@@ -12,7 +12,7 @@ Communicates directly via the official game API — no game client required.
 | Component | Details |
 |-----------|---------|
 | Python | 3.8+ (no external libraries required) |
-| `settings_N.json` | Account config with `user_id`, `auth_token`, `user_agent` |
+| `settings_N.json` | Account config: `request_data` (`user_id`, `password`, `syncode`, `kong_id`, `kong_token`, `kong_name`, …), `url`, `user_agent` |
 | `tuo.exe` | Custom-compiled TUO executable with hand-state patch (see Chapter 8); in parent folder (`../tuo.exe`) |
 | `arenagauntlet.txt` | Known opponent defense decks (`data/` folder) |
 | `attackdecks.txt` | Known attack decks for Brawl gauntlet (`data/` folder, auto-generated) |
@@ -36,6 +36,87 @@ Communicates directly via the official game API — no game client required.
 | `database.yml` | TUO database file (auto-managed, max ~310 MB) |
 
 > **Important:** All XML files must be kept up to date using **F→1 (Update XML Files)**. The event XMLs (`battle_events_h52.xml`, `raids_x42.xml`, `faction_wars_fp3.xml`) are read by D→28/29 for automatic event detection — they typically contain future events, so a single download suffices until a new event cycle begins.
+
+---
+
+## How to Start (EXE)
+
+Step-by-step set-up for the compiled `TyrantAPICommander.exe`. Nothing has to be installed (no Python needed). Running the plain Python script instead is described at the end of this chapter (optional).
+
+### Step 1 – Folders
+
+Create the layout below. `tuo.exe` (the simulator) lives in the **parent** folder of `data/`; the EXE and everything it reads or writes (settings, XMLs, logs, exports) live in `data/`.
+
+```
+TUO-Live/
+├── tuo.exe
+└── data/
+    └── TyrantAPICommander.exe
+```
+
+> If Windows or a virus scanner blocks the (unsigned) EXE on first start, allow it once. Start it by double-click, or from `cmd` / PowerShell inside `data/` so the window stays open after an error.
+
+### Step 2 – Add the first account (Settings Generator)
+
+On the very first start no `settings_*.json` exists yet. At the account selection enter **`998`** (Settings Generator). It builds the settings file from data you copy out of the browser:
+
+1. Open the game in your browser and log in.
+2. Open the developer tools (`F12`) → tab **Network**, then reload the game so requests appear.
+3. Pick one of the game's API requests (its payload contains `password=…&user_id=…&syncode=…&kong_id=…&kong_token=…`). Copy it in one of these formats:
+   - right-click → **Copy → Copy as cURL (cmd)** (recommended),
+   - the URL-encoded **Payload** (request body),
+   - or the JSON response.
+4. Paste it into the console and press **Enter twice**. Type `esc` on an empty line to cancel.
+5. Enter a name when asked. The file is saved as `settings_<name>.json` next to the EXE.
+
+The generator needs `user_id`, `password`, `kong_id` and `kong_token` (`syncode` and `kong_name` are read as well). Fixed client values (`unity`, `client_version`, `device_type`, …) are set automatically and must not be changed. Option **`999`** (Settings Help) shows the file format and an example conversion. Repeat step 2 for every further account — one `settings_<name>.json` per account.
+
+### Step 3 – Check the accounts
+
+At the account selection enter **`997`** (Check API for all accounts). Every account that answers is ready. To work with one account, select its number in the list; the main menu `A–F` opens.
+
+### Step 4 – Download the game data
+
+Main menu **F → 1 (Update XML Files)**. This downloads all XML files (cards, missions, events, raids, Guild War schedule, …) into `data/`. Repeat it after every game update; the automatic event detection (D→28 / D→29) reads the event XMLs from there. Optional: **F → 3** (`database.yml`, the TUO card database; auto-managed).
+
+### Step 5 – First test
+
+Use something harmless first:
+
+| Menu | What it does |
+|------|--------------|
+| D→13 | Claim the daily reward of the current account |
+| D→6 | Live Sim Battle (Arena) for the current account – needs `tuo.exe` and the XMLs from step 4 |
+
+If `tuo.exe` is missing, older than the patched sources (it answers `Unknown option`) or the XMLs are missing, the console says so.
+
+### Step 6 – Run all accounts
+
+The multi-account options (D→14 to D→26, D→28, D→29) appear as soon as more than one account exists. After choosing one, pick the account range and run mode (chapter *Multi-Account Range & Loop Selection*): all accounts once or in a loop, halves or quarters. Typical routines:
+
+- **D→19** Arena for all accounts (asks for combat log y/n; target mode is always *Focus on unknown decks*).
+- **D→28** unattended routine: daily bonus → active event (Raid/Brawl) → quest mission → Arena.
+
+Stop a loop with `ESC` / `Ctrl+C`.
+
+### Step 7 – Several instances in parallel (optional)
+
+Start the EXE several times and give every instance its own slice of the accounts (quarters/halves in the range menu) so that no account is touched by two instances. All instances share the files in `data/`.
+
+If the game server throttles ("please wait a moment", also visible in the browser), the EXE writes `PLEASE_WAIT.lock` into its folder and **all instances in that folder stop** with a message. Wait until the browser works again, then **delete `PLEASE_WAIT.lock` by hand** and start again. The lock is per folder / PC; a second PC with another public IP is not affected.
+
+### Optional files
+
+| File | Needed at the start? |
+|------|----------------------|
+| `arenagauntlet.txt` | No – filled by the script from battles (`WIN_`/`LOSS_`) and guild syncs (`GUILD_`) |
+| `attackdecks.txt` | No – auto-generated |
+| `outdatedIDs.txt` | Only for the salvage functions |
+| `combatlog/`, `export/`, `energylog/`, … | Created automatically while the tool runs |
+
+### Optional – run the Python script instead of the EXE
+
+Install Python 3.8 or newer (no extra packages needed), put `TyrantAPICommander.py` (and, if wanted, `check_combat_log.py`) into `data/` instead of the EXE and start it with `python TyrantAPICommander.py`. Steps 2 to 7 are identical. To build your own EXE from the script, use the standard PyInstaller call (`pyinstaller --onefile TyrantAPICommander.py`); the script detects the EXE mode and then uses the folder of the EXE as its data folder.
 
 ---
 
@@ -389,7 +470,7 @@ Standalone script — validates that `api_card_states` in each JSON log matches 
 
 Since v3 / v3.1 it also validates the complete sim input of every turn (errors per turn; win% jumps are warnings only):
 - `HAND SIZE`, `PLAYED NOT IN HAND`, `RECOMMENDED NOT IN HAND`, `AGREED FLAG` — hand size and the played/recommended card against the logged hand
-- `MODE`, `BGE` — TUO mode (`pvp` = Arena, `surge` = Brawl) against the file name; log `bge` against `effect` in the command
+- `MODE`, `BGE` — TUO mode (`pvp` = Arena, `surge` = Brawl) against the file name; log `bge` against the BGE slots in the command (`effect`, `yeffect`, `eeffect` — accepted if it matches any of them; GW uses all three)
 - `HAND MISMATCH`, `DECK CONTENT` — `hand` and deck in the command against the logged hand and `my_deck`
 - `FREEZE`, `PLAYED PREFIX`, `HAND NOT IN REMAINING DECK` — freeze count and deck prefix against the play history
 - `ENEMY:HAND T1`, `ENEMY:HAND MISMATCH` — Arena turn 1 has no `enemy:hand`; otherwise `enemy:hand` must equal the field of the previous round (kill list)
@@ -457,13 +538,25 @@ Generated by **B → 11 Sync All Guild Decks** (combined defense + attack pass).
 
 ## settings_N.json
 
+One file per account, in the `data/` folder. Create it with the **Settings Generator** (account selection → `998`, see *How to Start*); option `999` shows the format and an example conversion.
+
 ```json
 {
-  "user_id":           "12345678",
-  "auth_token":        "abcdef1234567890",
+  "request_data": {
+    "user_id":        "12345678",
+    "password":       "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6",
+    "syncode":        "1a2b3c4d5e6f...",
+    "kong_id":        "9876543",
+    "kong_token":     "z9y8x7w6v5u4...",
+    "kong_name":      "AccountDisplayName",
+    "unity":          "Unity5_4_2",
+    "client_version": "80",
+    "device_type":    "Firefox 147.0",
+    "os_version":     "Windows 10",
+    "platform":       "Web"
+  },
+  "url":               "mobile.tyrantonline.com",
   "user_agent":        "Mozilla/5.0 ...",
-  "kong_token":        "kongregate_token_optional",
-  "kong_name":         "AccountDisplayName",
   "play_enabled":      true,
   "mission_blacklist": [2301, 2305]
 }
@@ -471,13 +564,17 @@ Generated by **B → 11 Sync All Guild Decks** (combined defense + attack pass).
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `user_id` | — | Game user ID (required) |
-| `auth_token` | — | Login token (required) |
+| `request_data.user_id` | — | Game user ID (required) |
+| `request_data.password` | — | Login password hash (required) |
+| `request_data.syncode`, `kong_id`, `kong_token`, `kong_name` | — | Account identity from the browser request (required) |
+| `request_data.unity`, `client_version`, `device_type`, `os_version`, `platform` | — | Fixed client values, set by the generator (required, do not change) |
+| `url` | — | Game server host (required) |
 | `user_agent` | — | Browser user agent (required) |
-| `kong_token` | — | Kongregate token (optional) |
-| `kong_name` | — | Display name; read from top-level or `request_data.kong_name` |
 | `play_enabled` | `true` | Skip account in all multi-account operations if `false` |
+| `skip_brawl`, `skip_guildwar` | `false` | Skip the account in the multi-account Brawl / Guild War runs |
 | `mission_blacklist` | `[]` | Mission IDs permanently skipped by mission grind |
+
+`mission_fail_counts` and `mission_probe_ok` are written by the script (blacklist build-up, D→15). D→16 clears `mission_blacklist` and `mission_probe_ok` of accounts whose blacklist is not empty; it does not reset `mission_fail_counts`.
 
 ---
 
@@ -653,6 +750,33 @@ Generated by **B → 11 Sync All Guild Decks** (combined defense + attack pass).
 - **CHANGE** Suspicious logs — forecasts from the late fixed-order fallback (forecast source `reorder` with at most 2 hand cards; stored as `late_fallback` in the combat log, derived for older logs) are ignored in the suspicious check: they jump between 0 and 100 and are not comparable with the flexible forecast (script version 2026.11.04-20)
 - **NEW** Menu F > 6 > 8 "Replay Check": starts `replay_check.py` (must lie next to the script, tuo.exe in the parent folder) on `combatlog/suspicious`; asks games, log limit, workers, threads, flex-iter, all turns; resumable; result in `replay_check.txt` / `.csv`.
 - **FIX** Menu F > 5 (unknown sim.cpp flags) — the scan only recognised `f.count("x")` / `f.at("x")` in sim.cpp, so flags handled under another variable name (`played_turns`, `summon_turns`, `summon_src`, `cmd_damage`, `dead`) were reported as unknown. Any `.count("x")` / `.at("x")` / `->count(...)` access now counts as known.
+- **CHANGE** arenagauntlet.txt (WIN_/LOSS_ export after a fight) — (1) a NEW entry is only written when at least 80 % of the enemy deck cards were seen (was 2/3); (2) an existing entry is compared with the cards seen: the enemy counts as *changed* when the commander or the dominion differs or 3+ seen cards are not in the old deck. A changed deck replaces the entry even below 80 % / with fewer cards (a known-changed partial deck beats a known-outdated full one). An unchanged deck is kept when the old entry is more complete or when < 80 % was seen; only its `//Last seen on:` date is refreshed. GUILD_ entries (live fetch / sync) are not affected. Script version 2026.11.14-26
+- **NEW** gauntlet_export_log.jsonl (next to arenagauntlet.txt) — one JSON line per arenagauntlet export decision: `decision` (written_new_player / written_new_file / kept_existing / updated_same_or_better / replaced_changed / skipped_below_80_new_player / skipped_below_80_no_file / skipped_guild_entry_exists), enemy, guild, mode, `visible`/`eds`, card counts, old/new commander and dominion, `mismatched_cards` / `missing_from_new`, and the full old/new deck for `replaced_changed`. Rotated at 10 MB (`.1`). Script version 2026.11.14-27
+- **FIX** arenagauntlet export: the 80 % rule now always applies — a detected change (commander/dominion/≥3 cards) no longer replaces an entry when fewer than 80 % of the enemy deck were seen; the old entry is kept and only its date refreshed (logged as `kept_existing`). Script version 2026.11.14-28
+- **FIX** gauntlet_export_log.jsonl — `old_cards` now counts only the cards (without commander/dominion), like `new_cards`; before, the two values differed by 2 for identical decks. Outdated code comment corrected. Log only, no change in export behaviour. Script version 2026.11.14-29
+- **NEW** arenagauntlet export — fill-up: if an existing WIN_/LOSS_ entry has the same commander/dominion and the new sighting is incomplete (visible < eds) but shows 1-2 cards the entry lacks, and they fit into the free slots (eds − cards in the entry), they are appended to the entry (`merged_complete` in gauntlet_export_log.jsonl, with `added_cards`/`free_slots`). More new cards than free slots, or 3+ new cards = deck changed, no fill-up (below 80 % the old entry is then kept). Script version 2026.11.14-30
+- **CHANGE** arenagauntlet export — commander and dominion of an existing WIN_/LOSS_ entry are now always updated when they differ, whatever the number of seen cards; below 80 % (or fewer cards than the entry) the old cards stay as filler (`updated_cmd_dom_cards_kept` in gauntlet_export_log.jsonl). Script version 2026.11.14-31
+- **FIX** arenagauntlet export (-31 regression) — the commander/dominion-only update (old cards kept) also fired for sightings of 80 % or more when the new deck was smaller than the entry (ktoon, DenisB89, Tevrip); it now applies only below 80 %. From 80 % a commander/dominion change replaces the whole entry again. Script version 2026.11.14-32
+- **NEW** F → 6 → 2 Forecast calibration — new block "fights with a very extreme forecast": same rule as the suspicious-log filter (3+ turns in a row ≥ 95 % / ≤ 5 %, or turn 9), shows real losses (high) / wins (low) against the number expected from the forecast itself, split by mode, enemy deck complete/partial and deck source (live/gauntlet/none), with stall count. Answers whether the suspicious logs are ordinary chance or a sim bias. The log index now also stores deck source and end reason (cache version 2: the first run re-indexes all logs once, which takes a few minutes). Script version 2026.11.15-33
+- **FIX** check_combat_log.py — false alarm "EXTRA/MISSING flag h / perm_max_health" when the same card name stands several times on the board (e.g. a dead card plus two summons of the same name, turn 8/9): the pairing of expected and actual hand-state entries of equal names now also penalizes flags that only the actual entry has, so a poor expected entry no longer takes the richer entry of its twin. Checked against 865 combat logs: only the four reported logs change (18 → 0 findings), all others are identical. The sim itself was never affected.
+- **CHANGE** Living Mirrors PVP Challenge marked as LEGACY (event Oct 27 – Nov 24, 2026, completed): table `LIVING_MIRRORS_CHALLENGES` and the priority comments are labelled like the Forever Loyal table and kept as a reference for the rules of upcoming challenges. Detection is unchanged (the table is still only used while the event is active). Script version 2026.11.18-34
+- **FIX** F→6 Suspicious combat logs — (1) 'actual cards played' / KNOWN-DECK MISMATCH: for GW logs from script 2026.11.21-35 on, the enemy commander/dominion is now fixed to UID 50/51; before, in the last logged turn (own field empty) the layout detection failed and the own dominion (e.g. Alpha Replicant, UID 151) was listed as an enemy card. (2) Turns with an incomplete enemy deck (`enemy_deck_known` known < of, e.g. 1 of 10 cards, no live fetch / no gauntlet entry) are no longer rated (the sim played against a nearly empty deck, so 100 % is meaningless); battles without any rateable turn are skipped and counted in the line 'N battle(s) not rated' (script version 2026.11.21-49)
+- **CHANGE** Multi-Account Arena (F→19 / menu 39) — the target-mode prompt (Default / Focus unknown) was removed; the arena always uses 'Focus on unknown decks' like F→28 (script version 2026.11.21-48)
+- **CHANGE** Multi-Account Arena (F→19 / menu 39) aligned with the arena phase of F→28 — (1) the Loyal Challenge deck is no longer swapped before `live_sim_battle`; it is applied, verified (session aborts if verification fails) and restored inside `live_sim_battle` right before the first battle, (2) the challenge progress check/analysis is now active (`challenge_step`/`challenge_card_data`/`challenge_table` are passed), (3) stamina = 0 -> arena skipped without any deck swap, (4) failed login (`initialize` returned False) -> account skipped with 'Login failed'. Kept as before: target-mode prompt (Default / Focus unknown), network retry, PleaseWait skip, final summary. Brawl / Guild War branches unchanged (script version 2026.11.21-47)
+- **NEW** 'Only build up blacklist' option for Play Highest Mission – All Accounts (menu 32) — after the account range a question `Only build up blacklist? [y]` is asked. Mode y: no deck change (neither switch to slot 6 nor restore), no fallback mission M142, no per-run failure cap; every non-★★★ mission (highest first) is started once per run: it starts fine -> played once (energy is used) and remembered in `mission_probe_ok` of settings_N.json so the next run continues with the rest; it fails -> usual rule (4 attempts 10 s apart, server health check, blacklisted after 3 failed runs on a healthy server) and the run goes on with the next mission. Ends when all missions are tested or the energy is used up. 'Clear Mission Blacklist' (menu 16) also resets `mission_probe_ok` (script version 2026.11.21-46)
+- **FIX** Shared lock did not trigger — the server answers a throttled `init` / `startMission` with a bare `result=False` (no 'please wait' text), so `PLEASE_WAIT.lock` was never created and the multi-account loop kept running through all accounts. The lock is now also created when `init` returns no `user_data` for 3 different accounts in a row (reset by any successful init) and when a failed mission is followed by a failed health check (`MissionServerUnhealthy`) (script version 2026.11.21-45)
+- **CHANGE** Mission failure cap per run — after 3 failed missions (server healthy) in one 'Play Highest Mission' run of an account, no further candidates are tried; the remaining energy is played on the fallback mission (M142). Value fixed in the script (`_MISSION_MAX_FAILS_PER_RUN = 3`), not a setting; protects Brawl/Arena energy of the other accounts from waiting for hours on dead missions (script version 2026.11.21-44)
+- **CHANGE** Mission retry wait — the wait between the 4 `startMission` attempts is a fixed 10 s now (was 10/30/60 s + jitter); blacklisting still needs 3 failed runs on a healthy server (script version 2026.11.21-43)
+- **NEW** Shared 'please wait' lock — when any instance gets the server's 'please wait a moment' response it creates `PLEASE_WAIT.lock` next to the script (JSON: time, account, API call, server message; created atomically, first instance wins). Every API call of every instance checks for this file first: while it exists no request is sent, the instance shows who set it and when, waits for ENTER and ends. The file must be deleted manually when the limit is over. Note: in worker threads the exit ends only that thread (script version 2026.11.21-42)
+- **CHANGE** Init failure diagnostics — when `init` has no `user_data` the console and `api_errors.log` now show what the server really answered (`result`/`message`/`error`/`error_code`/keys, or 'empty response'), and the account selection waits for ENTER instead of closing at once, so a throttling or temporary ban message can be read (script version 2026.11.21-41)
+- **FIX** Mission blacklist during server problems — `startMission` was retried 3x at 2 s intervals (the server throttles that) and then the mission was blacklisted for good, whatever the reason; during the server overload of 2026-11-21 ~150 playable missions of 3 accounts were blacklisted within 5 minutes. Now: 4 attempts with growing waits (10 s / 30 s / 60 s + jitter); after the last failure a health check (`init` with `user_data`) runs — if the server is not healthy the mission is NOT blacklisted and the account's session stops (`MissionServerUnhealthy`); on a healthy server the mission is skipped for this run and only blacklisted after 3 failed runs (counter `mission_fail_counts` in settings_N.json, reset on success; `MissionSkipped` / `MissionBlacklisted` log entries now include the server's error text). Script version 2026.11.21-40
+- **FIX** Multi-account summary (Brawl / Guild War) showed invented results — `stats` was not reset per account, so an account skipped with `skip_guildwar` / `skip_brawl` (or one that returned nothing) was added to the summary again with the stats of the previous account. `stats` is reset to None for every account now (script version 2026.11.21-39)
+- **FIX** Guild War card map frozen — `_gw_card_map` was only built when it did not exist yet (`vars()` guard), so it kept the card map of the first turn of the first GW battle for all later turns AND battles of the session: enemy uid 1, enemy dominion/forts (uid 51-53) and the own forts of an old battle were sent to the sim, newly revealed enemy cards never appeared in `enemy:field` / `enemy:hand-state`. The map is rebuilt from the current battle data every turn now (script version 2026.11.21-38). `check_combat_log.py`: GW logs from -35 on are checked with the verified layout (own 150/151/101-110/152+, enemy 50/51/1-10/52+; same as Brawl), and ENEMY:PLAYED uses the enemy hand 1-10 for GW
+- **FIX** Summon source (`summon_src`) — summons made in the `upkeep` phase (e.g. Death Temple -> Kozel the Deathless) were not recorded as summoned by that card, so the unit lost its `summon_src` hint in hand-state. All phases (actions, upkeep, begin, end) are scanned now (script version 2026.11.21-37). `check_combat_log.py`: a script-summed `berserk_attack` is no longer assigned to the wrong card of two same-named twins (false 'MISSING flag')
+- **FIX** Guild War enemy deck — the live deck fetch (`_fetch_enemy_deck_live`) was never called in the Guild War flow, only the name-only cache lookup in arenagauntlet.txt. GW now follows the Brawl order: live fetch (guild from the cache hit) -> last known cache deck -> partial deck built per round. The combat log now records `enemy_guild`, `enemy_deck_source`, `enemy_deck_live_status` and `enemy_deck_gauntlet` for GW (script version 2026.11.21-36)
+- **FIX** Guild War live sim — commander/dominion UIDs were crossed: when we are the defender (own hand 101-110) the own commander/dominion are 150/151 and the enemy's are 50/51, but the state ranges used the arena layout (own 50/51). The sim therefore received the enemy dominion (and the damage dealt to it) on our side and our dominion on the enemy side, which made the forecast wrong (e.g. 100 % while our own dominion was being destroyed). Also fixed: own/enemy summon UID ranges (own summons follow our forts at 154+, enemy summons 54+), the commander/dominion UIDs excluded from the partial-deck list, and the real enemy dominion (uid 51) is now taken from the board for the sim deck (it was never applied before because the commander is not in `card_map` in GW). Attacker layout (own = 1-10) unchanged, not verified (script version 2026.11.21-35)
+- **FIX** check_combat_log.py — false alarm "BGE: log bge 'X' vs cmd effect 'Furiosity'" in every GW turn: the check compared the logged own BGE only with the global `effect`, but GW passes the own BGE as `yeffect` (enemy BGE as `eeffect`, global BGE as `effect`). The log `bge` is now accepted if it matches any of the three slots. Checker only, no change to the sim command (checker update, no script version change)
+- **FIX** Live sim (enemy commander) — a cached arena/gauntlet deck can be outdated (e.g. a guildless player who rebuilt his deck within the 7-day retention; seen: cached commander Cain the Warden, enemy really played Sir Alaric the Swift, the sim used the wrong commander for 7 turns). The enemy commander and dominion (Alpha) slot are visible on the board from turn 1, so the sim now uses the real ones instead of the cached ones (the cached cards stay as filler). Console warning plus new log field `enemy_commander_replaced` ({cached, real, cached_alpha, real_alpha}) and a line in the log report. Script version 2026.11.14-24
 - **FIX** Raid (B > 28 and Play Raid) — the raid deck (slot 5) was only switched back at the end of a normal raid session. The early exits (getRaidInfo failed, no active raid, no battle energy, ESC) returned without restoring, so such accounts stayed on slot 5 and the following arena/mission session restored "slot 5" as its previous deck. The previous slot is now restored on every exit. Same fix for the highest-mission loop (slot 6) when there is no energy.
 - **CHANGE** Combat log field snapshot — removed redundant fields (`barrier`, `attack_boost`, `corrosion`, `flurry_countdown`, `max_hp`, `hp_pct`); logs now contain only `uid`, `card_id`, `name`, `hp`
 - **ADD** `MASTER_ARENA_CHALLENGES` and `CUTLASS_CHALLENGES` tables defined (deck rules TBD)

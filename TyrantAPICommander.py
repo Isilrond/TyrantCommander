@@ -29,6 +29,7 @@ Conventions: "# FIX:" marks bug fixes with the reason; export/*.txt are diagnost
 # Set to True to enable detailed startup debugging
 # Can also be enabled via --debug command line argument
 import sys
+import random
 DEBUG_MODE = '--debug' in sys.argv or '-d' in sys.argv
 
 if DEBUG_MODE:
@@ -146,7 +147,7 @@ if DEBUG_MODE:
 
 # Script version: written into every combat log, so old logs can be told apart from fixed behaviour.
 # Format YYYY.MM.DD-N; raise it with every behaviour change.
-SCRIPT_VERSION = "2026.11.07-23"
+SCRIPT_VERSION = "2026.11.21-49"
 # Forecast = flex value of the card that is played (known before the card is played). When it differs from
 # the reorder forecast by at least this many points, the turn gets a marker in the log and on the console.
 FORECAST_DIFF_FLAG = 40
@@ -409,6 +410,7 @@ class TyrantAPI:
         kwargs : dict
             Named parameters for the API call.
         """
+        _check_please_wait_lock()   # another (or this) instance hit "please wait" -> no request at all
         if credentials:
             url = f'https://{self.url}/api.php?message={message}&user_id={self.req["user_id"]}'
         else:
@@ -519,6 +521,7 @@ class TyrantAPI:
                 msg = str(parsed.get('message', '')).lower()
                 if 'please wait' in msg or 'wait a moment' in msg:
                     _pw_msg = parsed.get('message', 'Please wait a moment')
+                    _create_please_wait_lock(self.req.get('kong_name', '?'), message, _pw_msg)
                     _write_api_error_log(
                         self.req.get('kong_name', '?'), message,
                         'PleaseWait',
@@ -1050,6 +1053,64 @@ class PleaseWaitError(Exception):
     pass
 
 
+# ── Shared "please wait" lock: one instance gets the rate limit -> ALL instances stop ──────────────
+PLEASE_WAIT_LOCK_NAME = 'PLEASE_WAIT.lock'
+
+def _please_wait_lock_path():
+    return os.path.join(SCRIPT_DIR, PLEASE_WAIT_LOCK_NAME)
+
+def _create_please_wait_lock(account, api_msg, server_msg):
+    """Create the lock file (atomic, first instance wins). It is deleted manually by the user."""
+    try:
+        import json as _jl
+        with open(_please_wait_lock_path(), 'x', encoding='utf-8') as _f:
+            _jl.dump({'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'account': account,
+                      'api_call': api_msg, 'server_message': server_msg}, _f, indent=2)
+    except FileExistsError:
+        pass
+    except Exception:
+        pass
+
+_INIT_FAIL_ACCOUNTS = set()   # accounts whose init failed in a row (reset by any successful init)
+
+def _note_init_result(ok, account=''):
+    """The server often answers a throttled init with a bare result=False (no 'please wait' text).
+    3 DIFFERENT accounts failing init in a row = rate limit -> create the shared lock."""
+    if ok:
+        _INIT_FAIL_ACCOUNTS.clear()
+        return
+    _INIT_FAIL_ACCOUNTS.add(account or '?')
+    if len(_INIT_FAIL_ACCOUNTS) >= 3:
+        _create_please_wait_lock(account or '?', 'init',
+                                 'init without user_data for ' + ', '.join(sorted(_INIT_FAIL_ACCOUNTS)[:6]) + ' in a row')
+
+def _check_please_wait_lock():
+    """If the lock file exists: show why and end this instance (no further API request is sent)."""
+    _lp = _please_wait_lock_path()
+    if not os.path.exists(_lp):
+        return
+    _info = ''
+    try:
+        import json as _jl
+        with open(_lp, 'r', encoding='utf-8') as _f:
+            _d = _jl.load(_f)
+        _info = (f"  Set by: {_d.get('account','?')} at {_d.get('time','?')}  "
+                 f"({_d.get('api_call','?')}: {_d.get('server_message','')})")
+    except Exception:
+        pass
+    print("\n" + "!" * 70)
+    print("  ⛔ 'Please wait a moment' lock active – this instance stops.")
+    if _info:
+        print(_info)
+    print(f"  Delete the file manually when the limit is over:\n  {_lp}")
+    print("!" * 70)
+    try:
+        input("\n[ENTER] to exit...")
+    except Exception:
+        pass
+    raise SystemExit(3)
+
+
 def _write_api_error_log(kong_name: str, api_msg: str, error_type: str, detail: str) -> None:
     """Append one line to export/api_errors.log.
 
@@ -1117,6 +1178,44 @@ $(document).ready(function(){
         except Exception:
             return set()
 
+    def _load_mission_probe_ok(self):
+        """Missions that started fine in 'only build up blacklist' mode (kept so the next run goes on with the rest)."""
+        try:
+            with open(self.settings_path, 'r') as f:
+                s = json.load(f)
+            return set(int(x) for x in s.get('mission_probe_ok', []))
+        except Exception:
+            return set()
+
+    def _save_mission_probe_ok(self, ok):
+        try:
+            with open(self.settings_path, 'r') as f:
+                s = json.load(f)
+            s['mission_probe_ok'] = sorted(ok)
+            with open(self.settings_path, 'w') as f:
+                json.dump(s, f, indent=2)
+        except Exception:
+            pass
+
+    def _load_mission_fail_counts(self):
+        """Persisted failure counter per mission (healthy server only): {mission_id: runs that failed}."""
+        try:
+            with open(self.settings_path, 'r') as f:
+                s = json.load(f)
+            return {int(k): int(v) for k, v in (s.get('mission_fail_counts') or {}).items()}
+        except Exception:
+            return {}
+
+    def _save_mission_fail_counts(self, counts):
+        try:
+            with open(self.settings_path, 'r') as f:
+                s = json.load(f)
+            s['mission_fail_counts'] = {str(k): v for k, v in sorted(counts.items()) if v > 0}
+            with open(self.settings_path, 'w') as f:
+                json.dump(s, f, indent=2)
+        except Exception:
+            pass
+
     def _save_mission_blacklist(self, blacklist):
         """Persist mission blacklist (set of ints) back to settings file."""
         try:
@@ -1175,13 +1274,33 @@ $(document).ready(function(){
             # would otherwise silently set energy=0, stamina=0 and skip all phases.
             if not self.init_data or 'user_data' not in self.init_data:
                 _kn = self.api.req.get('kong_name', '?')
+                # show what the server really answered (ban / throttling / maintenance text, if any)
+                _srv = ''
+                try:
+                    if isinstance(self.init_data, dict):
+                        _srv = ' | '.join(f"{k}={self.init_data[k]}" for k in
+                                          ('result', 'message', 'error', 'error_message', 'error_code', 'status')
+                                          if k in self.init_data)
+                        if not _srv:
+                            _srv = 'keys=' + ','.join(list(self.init_data.keys())[:12]) if self.init_data else 'empty response'
+                    else:
+                        _srv = f'response={str(self.init_data)[:200]!r}'
+                except Exception:
+                    _srv = ''
                 if verbose:
                     print("✗ Init response missing user_data – server may be unavailable")
+                    if _srv:
+                        print(f"   Server answer: {_srv}")
                 else:
                     print("  ✗ Init incomplete (no user_data) – skipping account")
+                    if _srv:
+                        print(f"     Server answer: {_srv}")
                 _write_api_error_log(_kn, 'init', 'InitIncomplete',
-                                     'response missing user_data – server overloaded or connection dropped')
+                                     'response missing user_data – server overloaded or connection dropped'
+                                     + (f' | server answer: {_srv}' if _srv else ''))
+                _note_init_result(False, _kn)
                 return False
+            _note_init_result(True)
             if verbose:
                 print("✓ API connection successfully initialized")
                 print("✓ Login data is correct")
@@ -1636,6 +1755,7 @@ $(document).ready(function(){
                 bl = s.get('mission_blacklist', [])
                 if bl:
                     s['mission_blacklist'] = []
+                    s.pop('mission_probe_ok', None)      # restart the blacklist build-up from the top as well
                     with open(sf, 'w', encoding='utf-8') as fh:
                         _json.dump(s, fh, indent=2, ensure_ascii=False)
                     # Verify write
@@ -1652,7 +1772,7 @@ $(document).ready(function(){
                 print(f"  ✗ {nick}: {e}")
         print(f"\n  Total cleared: {cleared} entries across all accounts")
 
-    def play_highest_mission_loop(self, silent=False):
+    def play_highest_mission_loop(self, silent=False, probe_only=False):
         """
         Plays the highest mission without ★★★ in auto+skip mode until energy
         is depleted.
@@ -1674,6 +1794,8 @@ $(document).ready(function(){
         MISSION_SLOT  = '6'
         _ud_m         = self.init_data.get('user_decks', {})
         _s6_exists    = (MISSION_SLOT in _ud_m or int(MISSION_SLOT) in _ud_m)
+        if probe_only:
+            _s6_exists = False   # blacklist build-up: no deck change at all (neither switch nor restore)
         _prev_slot_m  = str(self.init_data.get('user_data', {}).get('active_deck', '1'))
         if _s6_exists and _prev_slot_m != MISSION_SLOT:
             self.api.call('setActiveDeck', deck_id=MISSION_SLOT)
@@ -1703,6 +1825,14 @@ $(document).ready(function(){
         # Load blacklist early - nested functions reference it as a closure variable.
         # Python 3.14 requires it to be assigned BEFORE the nested functions are defined.
         blacklist = self._load_mission_blacklist()
+        session_skip = set()                        # failed in THIS run on a healthy server, not (yet) blacklisted
+        fail_counts  = self._load_mission_fail_counts()
+        _MISSION_BL_RUNS = 3                        # blacklist only after this many failed runs
+        _MISSION_MAX_FAILS_PER_RUN = 10**9 if probe_only else 3   # fixed (3): after this many failed missions in one run -> only fallback mission for the rest
+        _run_fails = [0]
+        probe_done = set()                          # blacklist build-up: missions already tested (persisted)
+        if probe_only:
+            probe_done = self._load_mission_probe_ok()
 
         def unlocked_never_played():
             """
@@ -1723,7 +1853,7 @@ $(document).ready(function(){
         def apply_blacklist():
             """Mark all blacklisted mission_ids in mc so build_candidates skips them.
             Call this after every mc reload from the server."""
-            for _mid in blacklist:
+            for _mid in (blacklist | session_skip):
                 mc.setdefault(_mid, {})['star3'] = 'BLACKLISTED'
 
         def build_candidates():
@@ -1733,11 +1863,13 @@ $(document).ready(function(){
             Excludes missions with star3='1' (done) or 'BLACKLISTED' (failed).
             """
             cands = {}
+            if _run_fails[0] >= _MISSION_MAX_FAILS_PER_RUN:
+                return cands   # too many failing missions this run -> only the fallback mission is played
             for mid, d in mc.items():
                 if d.get('star3') not in ('1', 'BLACKLISTED'):
                     cands[mid] = (int(d.get('complete', 0)), d.get('star2') == '1')
             for mid in unlocked_never_played():
-                if mid not in cands and mid not in blacklist:
+                if mid not in cands and mid not in blacklist and mid not in session_skip:
                     cands[mid] = (0, False)
             return cands
 
@@ -1795,14 +1927,24 @@ $(document).ready(function(){
                         print(f"\n  ⚡ Energy depleted - stopping.")
                     break
 
-                mission_id, wins_so_far, stars = best_incomplete()
+                if probe_only:
+                    _pc = [(_m, _c) for _m, _c in sorted(build_candidates().items(), reverse=True) if _m not in probe_done]
+                    if not _pc:
+                        if not silent:
+                            print(f"\n  ✓ All non-★★★ missions tested - nothing left to probe")
+                        break
+                    mission_id = _pc[0][0]
+                    wins_so_far, _s2p = _pc[0][1]
+                    stars = stars_for(wins_so_far, _s2p)
+                else:
+                    mission_id, wins_so_far, stars = best_incomplete()
 
                 cost = mission_energy_cost(mission_id)
                 if cost and energy < cost:
                     # Top mission too expensive – find highest affordable candidate
                     cands = build_candidates()
                     affordable = [(mid, w, s2) for mid, (w, s2) in sorted(cands.items(), reverse=True)
-                                  if not mission_energy_cost(mid) or mission_energy_cost(mid) <= energy]
+                                  if (not mission_energy_cost(mid) or mission_energy_cost(mid) <= energy) and mid not in probe_done]
                     if not affordable:
                         if not silent:
                             print(f"\n  ⚡ Energy {energy} < cheapest available mission - stopping.")
@@ -1820,41 +1962,86 @@ $(document).ready(function(){
                 last_mission = mission_id
                 run += 1
 
-                # startMission – retry up to 3 times immediately before blacklisting
-                _BLACKLIST_THRESHOLD = 3
+                # startMission – the server throttles quick repeats, so retry with growing waits.
+                # A failure is only held against the MISSION when the server itself is healthy.
+                _MISSION_RETRY_WAITS = (10, 10, 10)   # fixed 10 s between the 4 attempts
+                _MAX_ATTEMPTS = len(_MISSION_RETRY_WAITS) + 1
                 result = None
-                for _attempt in range(1, _BLACKLIST_THRESHOLD + 1):
+                for _attempt in range(1, _MAX_ATTEMPTS + 1):
                     result = self.api.call('startMission', mission_id=str(mission_id))
                     if result and result.get('result') in (True, 1, '1', 'true'):
                         break
-                    if _attempt < _BLACKLIST_THRESHOLD:
+                    if _attempt < _MAX_ATTEMPTS:
+                        _w = _MISSION_RETRY_WAITS[_attempt - 1]
                         if not silent:
-                            print(f"  [{run:>3}] ✗ M{mission_id} startMission failed ({_attempt}/{_BLACKLIST_THRESHOLD}) – retrying...")
-                        time.sleep(2.0)
+                            print(f"  [{run:>3}] ✗ M{mission_id} startMission failed ({_attempt}/{_MAX_ATTEMPTS}) – retrying in {_w:.0f}s...")
+                        time.sleep(_w)
                 if not result or result.get('result') not in (True, 1, '1', 'true'):
                     _kn_m = self.api.req.get('kong_name', '?')
+                    _err_txt = ''
+                    try:
+                        _err_txt = ' | '.join(f"{k}={result[k]}" for k in ('message', 'error', 'error_message', 'error_code') if result and k in result)
+                    except Exception:
+                        pass
                     if mission_id == FALLBACK:
                         # Fallback mission must never be blacklisted – it is always
                         # the last resort. Treat repeated failures as a connection
                         # issue and stop the session instead.
                         if not silent:
                             print(f"  [{run:>3}] ✗ M{mission_id} startMission failed "
-                                  f"{_BLACKLIST_THRESHOLD}x – stopping (fallback mission, not blacklisted)")
+                                  f"{_MAX_ATTEMPTS}x – stopping (fallback mission, not blacklisted)")
                             self._print_api_error(result, 'startMission')
                         _write_api_error_log(_kn_m, 'startMission', 'MissionFallbackFailed',
-                                             f"M{mission_id} failed {_BLACKLIST_THRESHOLD}x – session stopped")
+                                             f"M{mission_id} failed {_MAX_ATTEMPTS}x – session stopped {_err_txt}")
                         losses += 1
                         break
-                    if not silent:
-                        print(f"  [{run:>3}] ✗ M{mission_id} startMission failed {_BLACKLIST_THRESHOLD}x – blacklisted")
-                        self._print_api_error(result, 'startMission')
-                    _write_api_error_log(_kn_m, 'startMission', 'MissionBlacklisted',
-                                         f"M{mission_id} failed {_BLACKLIST_THRESHOLD}x – blacklisted")
-                    blacklist.add(mission_id)
+                    # Server health check: without user_data the server is overloaded / throttling,
+                    # then the mission is NOT to blame – never blacklist, stop this account's session.
+                    _init_backup = self.init_data
+                    _healthy = self.initialize(verbose=False)
+                    if not _healthy:
+                        self.init_data = _init_backup
+                        if not silent:
+                            print(f"  [{run:>3}] ⚠ M{mission_id} failed {_MAX_ATTEMPTS}x while the server is not answering properly "
+                                  f"– NOT blacklisted, stopping this session")
+                        _create_please_wait_lock(_kn_m, 'startMission', f"M{mission_id} failed {_MAX_ATTEMPTS}x and init without user_data")
+                        _write_api_error_log(_kn_m, 'startMission', 'MissionServerUnhealthy',
+                                             f"M{mission_id} failed {_MAX_ATTEMPTS}x, server not healthy – not blacklisted, session stopped {_err_txt}")
+                        losses += 1
+                        break
+                    self.init_data = _init_backup if not self.init_data else self.init_data
+                    fail_counts[mission_id] = fail_counts.get(mission_id, 0) + 1
+                    self._save_mission_fail_counts(fail_counts)
+                    _run_fails[0] += 1
+                    if _run_fails[0] >= _MISSION_MAX_FAILS_PER_RUN and not silent:
+                        print(f"  ⚠ {_run_fails[0]} missions failed in this run – rest of the energy goes to fallback M{FALLBACK}")
+                    if fail_counts[mission_id] >= _MISSION_BL_RUNS:
+                        if not silent:
+                            print(f"  [{run:>3}] ✗ M{mission_id} startMission failed in {fail_counts[mission_id]} runs on a healthy server – blacklisted")
+                            self._print_api_error(result, 'startMission')
+                        _write_api_error_log(_kn_m, 'startMission', 'MissionBlacklisted',
+                                             f"M{mission_id} failed {_MAX_ATTEMPTS}x in {fail_counts[mission_id]} runs (server healthy) – blacklisted {_err_txt}")
+                        blacklist.add(mission_id)
+                        fail_counts.pop(mission_id, None)
+                        self._save_mission_fail_counts(fail_counts)
+                        self._save_mission_blacklist(blacklist)
+                    else:
+                        if not silent:
+                            print(f"  [{run:>3}] ✗ M{mission_id} startMission failed {_MAX_ATTEMPTS}x (run {fail_counts[mission_id]}/{_MISSION_BL_RUNS}) "
+                                  f"– skipped for this run, not blacklisted yet")
+                            self._print_api_error(result, 'startMission')
+                        _write_api_error_log(_kn_m, 'startMission', 'MissionSkipped',
+                                             f"M{mission_id} failed {_MAX_ATTEMPTS}x (run {fail_counts[mission_id]}/{_MISSION_BL_RUNS}) – skipped this run {_err_txt}")
+                        session_skip.add(mission_id)
                     apply_blacklist()
-                    self._save_mission_blacklist(blacklist)
                     losses += 1
                     continue
+                if mission_id in fail_counts:
+                    fail_counts.pop(mission_id, None)
+                    self._save_mission_fail_counts(fail_counts)
+                if probe_only:
+                    probe_done.add(mission_id)           # starts fine -> never test it again
+                    self._save_mission_probe_ok(probe_done)
 
                 energy      = int(result.get('user_data', {}).get('energy', energy))
                 battle_id   = result.get('battle_data', {}).get('battle_id')
@@ -1977,6 +2164,14 @@ $(document).ready(function(){
         if active_accounts is None:
             return
 
+        _probe_in = input_with_esc("\n  Only build up blacklist? (test every non-★★★ mission, no deck change, no fallback; "
+                                   "[y] yes / Enter = normal, ESC=Cancel): ", allow_empty=True)
+        if _probe_in is None:
+            return
+        _probe_only = _probe_in.strip().lower().startswith('y')
+        if _probe_only:
+            print("  ✓ Mode: only build up blacklist (energy is still used by missions that start fine)")
+
         total_w = total_l = total_g = 0
         _loop_count = 0
         while True:
@@ -1994,7 +2189,7 @@ $(document).ready(function(){
                     if not tmp.initialize(verbose=False):
                         print(f"  ✗ Login failed")
                         continue
-                    w, l, g = tmp.play_highest_mission_loop()
+                    w, l, g = tmp.play_highest_mission_loop(probe_only=_probe_only)
                     total_w += w; total_l += l; total_g += g
                 except PleaseWaitError as e:
                     print(f"  ✗ API busy: {e}")
@@ -7015,7 +7210,7 @@ $(document).ready(function(){
 
     # ── Log analysis reports (Menu F > 9) ─────────────────────────────────────────────────────────
 
-    LOGREP_CACHE_VERSION = 1
+    LOGREP_CACHE_VERSION = 2
 
     @staticmethod
     def _logrep_parse(path, size):
@@ -7038,6 +7233,7 @@ $(document).ready(function(){
         return {'sz': size, 'win': 1 if res == 'WIN' else 0, 'mode': d.get('mode') or '?',
                 'acct': d.get('account') or '?', 'enemy': d.get('enemy_name') or '?',
                 'ver': str(d.get('script_version') or ''), 'tuo': str(tb.get('sha12') or tb.get('mtime') or '-'),
+                'src': str(d.get('enemy_deck_source') or '-'), 'end': str(d.get('end_reason') or '-'),
                 'deck': ', '.join(cards), 'turns': turns}
 
     def _logrep_index(self, min_version=''):
@@ -7263,6 +7459,53 @@ $(document).ready(function(){
         block("== turns 1-9, enemy deck only partly known ==", [r for r in rows if r[0] <= 9 and r[5]])
         for m in ('arena', 'brawl'):
             block(f"== turns 1-9, {m} ==", [r for r in rows if r[0] <= 9 and r[4] == m])
+        # --- Fights the suspicious-log filter looks at: 3+ turns in a row >= 95 % (or <= 5 %), or such a value in turn 9.
+        # Expected = sum of (1 - mean flagged forecast) for the high group (losses), resp. mean flagged forecast (wins) for the low group.
+        def _flag(rec, high):
+            ts = sorted((t for t in rec['turns'] if t[0] is not None and t[1] is not None and t[0] <= 9), key=lambda t: t[0])
+            ok = (lambda v: v >= 95) if high else (lambda v: v <= 5)
+            run, best, vals = [], [], []
+            for t in ts:
+                if ok(t[1]):
+                    run.append(t)
+                    if len(run) >= 3:
+                        best = list(run)
+                else:
+                    run = []
+            for t in ts:
+                if t[0] == 9 and ok(t[1]) and t not in best:
+                    best = best + [t]
+            return best
+
+        P("== FIGHTS WITH A VERY EXTREME FORECAST (same rule as the suspicious-log filter) ==")
+        P("  high = 3+ turns in a row >= 95 % or turn 9 >= 95 %: real losses vs. losses expected from the forecast itself")
+        P("  low  = 3+ turns in a row <= 5 % or turn 9 <= 5 %: real wins vs. wins expected from the forecast itself")
+        P("")
+
+        def _ext(title, rs, high):
+            fl = [(r, _flag(r, high)) for r in rs]
+            fl = [(r, b) for r, b in fl if b]
+            if not fl:
+                P(f"  {title:<40} no fights")
+                return
+            bad = sum((1 - r['win']) if high else r['win'] for r, b in fl)
+            exp = sum((1 - (sum(t[1] for t in b) / len(b)) / 100.0) if high else (sum(t[1] for t in b) / len(b)) / 100.0 for r, b in fl)
+            stalls = sum(1 for r, b in fl if high and not r['win'] and r.get('end') == 'stall')
+            tail = f"  (of these stalls: {stalls})" if high and bad else ''
+            P(f"  {title:<40} fights {len(fl):>5}  real {'losses' if high else 'wins'} {bad:>4} ({100.0 * bad / len(fl):.1f} %)  expected {exp:>6.1f} ({100.0 * exp / len(fl):.1f} %){tail}")
+
+        for high in (True, False):
+            P("  -- high (>= 95 %) --" if high else "  -- low (<= 5 %) --")
+            _ext("all fights", recs, high)
+            for m in ('arena', 'brawl'):
+                _ext(f"{m}", [r for r in recs if r['mode'] == m], high)
+            _ext("enemy deck complete / unknown", [r for r in recs if not any(t[3] for t in r['turns'])], high)
+            _ext("enemy deck only partly known", [r for r in recs if any(t[3] for t in r['turns'])], high)
+            for sv in ('live', 'gauntlet', 'none'):
+                _ext(f"deck source {sv}", [r for r in recs if r.get('src') == sv], high)
+            P("")
+        P("  Reading: real clearly above expected = the sim is too optimistic in that group; real close to expected = ordinary chance.")
+        P("")
         self._logrep_write('report_forecast_calibration', out)
 
     def report_deck_changes(self, min_version='', min_fights=20):
@@ -7752,6 +7995,7 @@ $(document).ready(function(){
         print(f"{'='*70}")
 
         hits = []
+        _n_incomplete = 0   # battles skipped: enemy deck incomplete in every turn
         for path in sorted(files):
             try:
                 with open(path, 'r', encoding='utf-8') as f:
@@ -7768,9 +8012,21 @@ $(document).ready(function(){
                 _fc = _t.get('forecast') or {}
                 return bool(_fc.get('late_fallback')
                             or (_fc.get('source') == 'reorder' and len(_t.get('hand') or []) <= 2))
-            pcts = [(t.get('turn'), t.get('tuo_win_pct'), t.get('card_played'))
-                    for t in turns if t.get('tuo_win_pct') is not None and not _late_fb(t)]
+            # Turns where the enemy deck was still incomplete (e.g. 1 of 10 cards known, no live
+            # fetch / no gauntlet entry) are not comparable either: the sim played against a
+            # (nearly) empty enemy deck, so 100 % says nothing -> not used, counted separately.
+            def _incomplete_deck(_t):
+                _dk0 = _t.get('enemy_deck_known') or {}
+                try:
+                    return bool(_dk0.get('of')) and int(_dk0.get('known', 0)) < int(_dk0['of'])
+                except Exception:
+                    return False
+            _pcts_all = [(t.get('turn'), t.get('tuo_win_pct'), t.get('card_played'), t)
+                         for t in turns if t.get('tuo_win_pct') is not None and not _late_fb(t)]
+            pcts = [(a, b, c) for (a, b, c, _tt) in _pcts_all if not _incomplete_deck(_tt)]
             if not pcts:
+                if _pcts_all:
+                    _n_incomplete += 1
                 continue
             if result == 'LOSS':
                 flagged = [x for x in pcts if x[1] >= loss_min]
@@ -7797,6 +8053,12 @@ $(document).ready(function(){
                     _nm = _re.sub(r'-\d+$', '', _c.strip())
                     _exp_cnt[_nm] = _exp_cnt.get(_nm, 0) + 1
             _act = {}
+            # GW layout since script 2026.11.21-35: own commander 150 / dominion 151 / hand 101-110,
+            # enemy 50 / 51 / hand 1-10 -> fixed, independent of whether the own hand is visible
+            # (in the last logged turn the own field is empty: own dominion landed in the enemy list)
+            _mv = _re.search(r'(\d+)\.(\d+)\.(\d+)-(\d+)', str(data.get('script_version') or ''))
+            _gw_new = (data.get('mode') == 'gw' and bool(_mv)
+                       and tuple(int(x) for x in _mv.groups()) >= (2026, 11, 21, 35))
             for _t in turns:
                 _cnt = {}
                 for _c in (_t.get('field') or {}).get('enemy', []):
@@ -7809,8 +8071,9 @@ $(document).ready(function(){
                 # (decide per turn from the field AND the board: own commander uid 150 = brawl defender
                 #  position; the field alone is empty in the first turns, which put the own commander
                 #  and dominion into the 'actual cards played' list)
-                _own_hi = (any(isinstance(_c.get('uid'), int) and 101 <= _c['uid'] <= 110
-                               for _c in (_t.get('field') or {}).get('own', []))
+                _own_hi = (_gw_new
+                           or any(isinstance(_c.get('uid'), int) and 101 <= _c['uid'] <= 110
+                                  for _c in (_t.get('field') or {}).get('own', []))
                            or any(_c.get('uid') == 150
                                   for _c in (_t.get('board') or {}).get('own', [])))
                 _en_cmd = ('50', '51') if _own_hi else ('150', '151')
@@ -7844,6 +8107,8 @@ $(document).ready(function(){
             except Exception as ex:
                 print(f"  ⚠ Could not clear {out_dir}: {ex}")
 
+        if _n_incomplete:
+            print(f"\n  ℹ  {_n_incomplete} battle(s) not rated: enemy deck incomplete in every turn (forecast not meaningful)")
         if not hits:
             print(f"\n  ✓ No suspicious battles found")
             return
@@ -11470,6 +11735,41 @@ $(document).ready(function(){
                     self._last_deck_added_shown = list(self._last_deck_added)
             except Exception:
                 pass
+        # A cached arena/gauntlet deck can belong to an older version of the enemy's deck. The commander is
+        # visible on the board from turn 1, so simulate with the real one instead of the cached one.
+        self._last_cmdr_fix = None
+        try:
+            _rc = getattr(self, '_real_enemy_cmdr', None)
+            if (_rc or getattr(self, '_real_enemy_alpha', None)) and enemy_deck:
+                _rc = _rc or ''
+                import re as _re3
+                _pk3 = [x.strip() for x in enemy_deck.split(',') if x.strip()]
+                _oc = _re3.sub(r'-\d+$', '', _pk3[0]) if _pk3 else ''
+                _ra = getattr(self, '_real_enemy_alpha', None)
+                _fixed = {}
+                if _pk3 and _oc and _rc and _oc != _rc:
+                    _sfx = _re3.search(r'-\d+$', _pk3[0])
+                    _pk3[0] = _rc + (_sfx.group(0) if _sfx else '')
+                    _fixed = {'cached': _oc, 'real': _rc}
+                if _ra and len(_pk3) > 1 and ('Alpha ' in _pk3[1] or 'Nexus' in _pk3[1]):
+                    _oa = _re3.sub(r'-\d+$', '', _pk3[1])
+                    if _oa != _ra:
+                        _sfa = _re3.search(r'-\d+$', _pk3[1])
+                        _pk3[1] = _ra + (_sfa.group(0) if _sfa else '')
+                        _fixed['cached_alpha'] = _oa
+                        _fixed['real_alpha'] = _ra
+                if _fixed:
+                    enemy_deck = ', '.join(_pk3)
+                    cmd[2] = enemy_deck
+                    self._last_cmdr_fix = _fixed
+                    _desc = ', '.join(f"{a} -> {b}" for a, b in (
+                        (_fixed.get('cached'), _fixed.get('real')), (_fixed.get('cached_alpha'), _fixed.get('real_alpha'))) if a)
+                    if getattr(self, '_last_cmdr_fix_shown', None) != _desc:
+                        print(f"  ⚠ Cached enemy deck is outdated ({_desc}) – "
+                              f"simulating with the commander/dominion the enemy really plays", flush=True)
+                    self._last_cmdr_fix_shown = _desc
+        except Exception:
+            pass
         _live_used = bool(getattr(self, '_tuo_live_ok', True) and (hand_states or enemy_hand_states))
         if _live_used:
             def _base_nm(n):
@@ -11942,10 +12242,13 @@ $(document).ready(function(){
             if not toks:
                 continue
             src = {}
-            for a in (tv.get('actions') or []):
-                if isinstance(a, dict) and a.get('skill_id') == 'summon':
-                    for t in (a.get('targets') or []):
-                        src[str(t)] = str(a.get('card_uid'))
+            # summons can happen in 'actions' (on play / activation) and in 'upkeep' (start-of-turn
+            # summons, e.g. Death Temple -> Kozel); both must be scanned or the summoner is lost
+            for _ph in ('actions', 'upkeep', 'begin', 'end'):
+                for a in (tv.get(_ph) or []):
+                    if isinstance(a, dict) and a.get('skill_id') == 'summon':
+                        for t in (a.get('targets') or []):
+                            src[str(t)] = str(a.get('card_uid'))
             for tok in toks:
                 uid = tok.get('card_uid')
                 if uid is None:
@@ -12334,6 +12637,9 @@ $(document).ready(function(){
         _dk = getattr(self, '_last_deck_known', None)
         if _dk:
             out['enemy_deck_known'] = dict(_dk)   # enemy deck only partly known: {'known': n, 'of': 10}
+        _cf = getattr(self, '_last_cmdr_fix', None)
+        if _cf:
+            out['enemy_commander_replaced'] = dict(_cf)   # cached deck had another commander than the enemy really plays
         _da = getattr(self, '_last_deck_added', None)
         if _da:
             out['enemy_deck_added'] = list(_da)   # enemy cards the sim had to add (seen in play, not in the known deck)
@@ -12485,6 +12791,10 @@ $(document).ready(function(){
                 L.append("Card values (sim, %s probes per card): %s" % (_tf.get('iter'), ', '.join(f"{k} {v}" for k, v in (_tf.get('values') or {}).items())))
             if t.get('enemy_deck_known'):
                 L.append(f"Enemy deck only partly known: {t['enemy_deck_known'].get('known')}/{t['enemy_deck_known'].get('of')} deck cards (forecast gets optimistic once the sim enemy runs out of cards)")
+            if t.get('enemy_commander_replaced'):
+                _f = t['enemy_commander_replaced']
+                L.append("Cached enemy deck outdated, simulated with the real commander/dominion: " + ', '.join(
+                    f"{a} -> {b}" for a, b in ((_f.get('cached'), _f.get('real')), (_f.get('cached_alpha'), _f.get('real_alpha'))) if a))
             if t.get('enemy_deck_added'):
                 L.append(f"Sim added enemy cards (seen in play, not in known deck): {', '.join(t['enemy_deck_added'])}")
             cd = (t.get('commander_damage') or {})
@@ -13290,6 +13600,15 @@ $(document).ready(function(){
                     _cl_own_uids = list(getattr(self, '_last_state_uids', []))
                     _enemy_states = _states_for_range(_enemy_range)
                     _cl_enemy_uids = list(getattr(self, '_last_state_uids', []))
+                    self._real_enemy_cmdr = None   # real enemy commander / dominion from the board (uid 50 / 51 = first two enemy slots)
+                    self._real_enemy_alpha = None
+                    try:
+                        if _cl_enemy_uids and _cl_enemy_uids[0] == 50 and _enemy_states:
+                            self._real_enemy_cmdr = _enemy_states[0][0]
+                            if len(_cl_enemy_uids) > 1 and _cl_enemy_uids[1] == 51 and len(_enemy_states) > 1:
+                                self._real_enemy_alpha = _enemy_states[1][0]
+                    except Exception:
+                        pass
 
                     self._tuo_enemy_played_all = self._parse_enemy_all_played_cards(battle_data, card_data, brawl_mode=False)
                     try:
@@ -13950,6 +14269,15 @@ $(document).ready(function(){
                     _cl_own_uids = list(getattr(self, '_last_state_uids', []))
                     _enemy_states = _brawl_states_for_range(_enemy_range)
                     _cl_enemy_uids = list(getattr(self, '_last_state_uids', []))
+                    self._real_enemy_cmdr = None   # real enemy commander / dominion from the board (uid 50 / 51 = first two enemy slots)
+                    self._real_enemy_alpha = None
+                    try:
+                        if _cl_enemy_uids and _cl_enemy_uids[0] == 50 and _enemy_states:
+                            self._real_enemy_cmdr = _enemy_states[0][0]
+                            if len(_cl_enemy_uids) > 1 and _cl_enemy_uids[1] == 51 and len(_enemy_states) > 1:
+                                self._real_enemy_alpha = _enemy_states[1][0]
+                    except Exception:
+                        pass
 
                     self._tuo_enemy_played_all = self._parse_enemy_all_played_cards(battle_data, card_data, brawl_mode=True)
                     try:
@@ -14265,6 +14593,7 @@ $(document).ready(function(){
 
         gw_wins = gw_losses = gw_wasted = 0
         first_iteration = True
+        _gw_guild_account_map = self._build_guild_account_map()   # guild -> proxy account for the live deck fetch
 
         while True:
             # ── Refresh and check energy ──────────────────────────────
@@ -14304,7 +14633,10 @@ $(document).ready(function(){
             enemy_name  = battle_data.get('enemy_name', 'Unknown')
             card_map    = battle_data.get('card_map', {})
 
-            # host_is_attacker=False -> we are defender (UIDs 101-110), enemy = attacker (1-10)
+            # NOTE: in the game we are ALWAYS the attacker in Guild War. 'host_is_attacker' is only the API's
+            # own flag; in practice it is False, which means our cards use UIDs 101-110 / 150 / 151 (forts 152..)
+            # and the enemy's use 1-10 / 50 / 51 (forts 52..). The 'host_is_attacker=True' branch (own = 1-10)
+            # is never used in practice.
             host_is_attacker = battle_data.get('host_is_attacker', False)
             brawl_mode_uids  = not host_is_attacker  # True=use 101-110 for own cards
 
@@ -14335,6 +14667,24 @@ $(document).ready(function(){
             gauntlet       = self._lookup_enemy_deck_gauntlet(enemy_name, '')
             enemy_deck_str = gauntlet[1] if gauntlet else None
             enemy_guild    = gauntlet[2] if gauntlet else ''
+            _gw_deck_src   = 'gauntlet' if enemy_deck_str else 'none'
+            _gw_gauntlet_deck = enemy_deck_str
+
+            # ── Live deck fetch (same order as Brawl): live -> last known cache deck -> partial deck per round ──
+            try:
+                _gw_live, _gw_fetch_status = self._fetch_enemy_deck_live(
+                    enemy_name, enemy_guild or '', card_data=card_data, guild_map=_gw_guild_account_map)
+            except Exception as _gw_fe:
+                _gw_live, _gw_fetch_status = None, f"error: {_gw_fe}"
+            if _gw_live:
+                enemy_deck_str = _gw_live
+                _gw_deck_src   = 'live'
+                print(f"  ✓ Live deck ({_gw_fetch_status}): {_gw_live}")
+            elif enemy_deck_str:
+                _gw_sym = "ℹ" if _gw_fetch_status == "no guild known" else "⚠"
+                print(f"  {_gw_sym} Live fetch: {_gw_fetch_status} – using cached deck")
+            else:
+                print(f"  ⚠ Live fetch: {_gw_fetch_status} – no deck available (partial deck per round)")
 
             # Derive enemy guild from faction_war data if not known from gauntlet.
             # Compare attacker/defender guild names against own guild name.
@@ -14473,8 +14823,9 @@ $(document).ready(function(){
                     # Exclude commander (50/150) and dominion (51/151) UIDs from
                     # rev_uids — they are passed separately to _build_tuo_deck_string
                     # and would otherwise appear twice (and out of order) in the string.
-                    _en_cmd_uid = 150 if brawl_mode_uids else 50
-                    _en_dom_uid = 151 if brawl_mode_uids else 51
+                    # Normal case (brawl_mode_uids = API flag host_is_attacker is False): enemy = 50/51; else 150/151.
+                    _en_cmd_uid = 50 if brawl_mode_uids else 150
+                    _en_dom_uid = 51 if brawl_mode_uids else 151
                     rev_uids = sorted(
                         [k for k in _gw_card_map.keys()
                          if k.isdigit()
@@ -14506,20 +14857,21 @@ $(document).ready(function(){
                     print(f"\n  ⏳ {_mode_lbl} ({', '.join(unique_names)}{freeze_info}{enemy_info}{fort_info})...")
 
                     # Build hand-state dicts for GW
-                    # GW UID schema (own dominion=always 51, enemy dominion=always 151)
-                    # Own forts occupy 152..152+n_own_forts-1
-                    # Enemy forts occupy 52..52+n_enemy_forts-1
-                    # Own summons occupy 52+n_enemy_forts..100
-                    # Enemy summons occupy 152+n_own_forts..200
+                    # GW UID schema in the normal case (we are always the attacker in the game; API flag
+                    # host_is_attacker is False = brawl_mode_uids; verified against combat logs):
+                    #   own   : commander 150, dominion 151, hand 101-110, forts 152.., summons after the forts
+                    #   enemy : commander 50,  dominion 51,  hand 1-10,    forts 52..,  summons after the forts
+                    # (before 2026.11.21 the commander/dominion and summon ranges were crossed, so the sim got
+                    #  the enemy dominion/damage on our side and ours on the enemy side)
                     _n_own_forts   = sum(1 for u in my_fort_uids if card_map.get(u))
                     _n_enemy_forts = sum(1 for u in en_fort_uids if card_map.get(u))
                     if brawl_mode_uids:  # own=101-110
-                        _gw_own_range   = ([50] + [51] + list(range(101, 111)) +
-                                           list(range(52 + _n_enemy_forts, 100)) +
-                                           list(range(152, 152 + _n_own_forts)))
-                        _gw_enemy_range = ([150] + [151] + list(range(1, 11)) +
-                                           list(range(52, 52 + _n_enemy_forts)) +
+                        _gw_own_range   = ([150] + [151] + list(range(101, 111)) +
+                                           list(range(152, 152 + _n_own_forts)) +
                                            list(range(152 + _n_own_forts, 200)))
+                        _gw_enemy_range = ([50] + [51] + list(range(1, 11)) +
+                                           list(range(52, 52 + _n_enemy_forts)) +
+                                           list(range(52 + _n_enemy_forts, 100)))
                     else:  # own=1-10
                         _gw_own_range   = ([50] + [51] + list(range(1, 11)) +
                                            list(range(152 + _n_enemy_forts, 200)) +
@@ -14528,9 +14880,11 @@ $(document).ready(function(){
                                            list(range(152, 152 + _n_enemy_forts)) +
                                            list(range(52 + _n_own_forts, 100)))
                     _gw_killed      = self._collect_killed_uids(battle_data, brawl_mode=brawl_mode_uids)
-                    if '_gw_card_map' not in vars():  # only if not already built above
-                        _gw_token_map.update(self._extract_token_card_map(battle_data))
-                        _gw_card_map = {**battle_data.get('card_map', {}), **_gw_token_map}
+                    # always rebuild from the CURRENT battle_data: a vars() guard here kept the card_map of the very
+                    # first turn (even across battles), so the enemy side was stale (enemy uid 1 / dominion / forts
+                    # of an old battle, newly revealed enemy cards never known)
+                    _gw_token_map.update(self._extract_token_card_map(battle_data))
+                    _gw_card_map = {**battle_data.get('card_map', {}), **_gw_token_map}
 
                     # Merge absolute HP from field into _gw_card_states
                     _gw_field_json = battle_data.get('field', {})
@@ -14616,6 +14970,19 @@ $(document).ready(function(){
                     _cl_own_uids = list(getattr(self, '_last_state_uids', []))
                     _gw_enemy_states = _gw_states_for_range(_gw_enemy_range)
                     _cl_enemy_uids = list(getattr(self, '_last_state_uids', []))
+                    self._real_enemy_cmdr = None   # real enemy commander / dominion from the board (uid 50 / 51 = first two enemy slots)
+                    self._real_enemy_alpha = None
+                    try:
+                        # In GW the commander (50/150) is not in card_map, so it is missing from the state list;
+                        # look the enemy commander / dominion up by uid instead of by list position.
+                        _gw_en_cu, _gw_en_du = (50, 51) if brawl_mode_uids else (150, 151)
+                        for _gw_u, _gw_st in zip(_cl_enemy_uids, _gw_enemy_states):
+                            if _gw_u == _gw_en_cu:
+                                self._real_enemy_cmdr = _gw_st[0]
+                            elif _gw_u == _gw_en_du:
+                                self._real_enemy_alpha = _gw_st[0]
+                    except Exception:
+                        pass
 
                     self._tuo_enemy_played_all = self._parse_enemy_all_played_cards(battle_data, card_data, brawl_mode=brawl_mode_uids)
                     try:
@@ -14735,8 +15102,10 @@ $(document).ready(function(){
                                 'battle_id': battle_id, 'mode': 'gw',
                                 'result': 'WIN' if _fail_win == 1 else 'LOSS',
                                 'account': _cl_acct, 'script_version': SCRIPT_VERSION, 'tuo_build': self._tuo_build_info(), 'enemy_name': enemy_name,
-                                'enemy_guild': '', 'bge': my_bge or None,
+                                'enemy_guild': enemy_guild or '', 'bge': my_bge or None,
                                 'my_deck': my_deck_str, 'enemy_deck': enemy_deck_str or None,
+                                'enemy_deck_source': _gw_deck_src, 'enemy_deck_live_status': _gw_fetch_status,
+                                'enemy_deck_gauntlet': _gw_gauntlet_deck or None,
                                 'turns': _gw_turns,
                             }, account_name=_cl_acct)
                             _gw_turns = []
@@ -14789,10 +15158,12 @@ $(document).ready(function(){
                             'result':      'WIN' if winner == 1 else 'LOSS',
                             'account':     _cl_acct,
                             'script_version': SCRIPT_VERSION, 'tuo_build': self._tuo_build_info(), 'enemy_name':  enemy_name,
-                            'enemy_guild': '',
+                            'enemy_guild': enemy_guild or '',
                             'bge':         my_bge or None,
                             'my_deck':     my_deck_str,
                             'enemy_deck':  enemy_deck_str or None,
+                            'enemy_deck_source': _gw_deck_src, 'enemy_deck_live_status': _gw_fetch_status,
+                            'enemy_deck_gauntlet': _gw_gauntlet_deck or None,
                             'turns':       _gw_turns,
                         }, account_name=_cl_acct)
                         _gw_turns = []
@@ -16064,8 +16435,9 @@ $(document).ready(function(){
     # required = cards that must be in the deck AND played; pool/pool_min = N copies from a list of card names
     # (duplicates in pool = copies wanted per type); commander = support commander that applies the needed skill.
 
-    # ── Living Mirrors PVP Challenge (Oct 27 – Nov 24, 2026) ────────────────────
-    LIVING_MIRRORS_CHALLENGES = [
+    # LEGACY — Living Mirrors PVP Challenge table (Oct 27 – Nov 24, 2026 event; completed, kept as reference
+    # for rules of upcoming challenges). Detection is unchanged: it is only used while the event is active.
+    LIVING_MIRRORS_CHALLENGES = [  # LEGACY (Oct–Nov 2026 event)
         # step 1 — Deal 30000 Damage
         {'name': 'Mirror Damage',
          'desc': 'Deal 30000 Damage in battles',
@@ -16814,7 +17186,7 @@ $(document).ready(function(){
     ]
 
     # ==================== [T02] CHALLENGE ENGINE: detect active step, find/upgrade cards ====================
-    # Priority: Living Mirrors > Forever Loyal (legacy) > Extreme > other permanent challenges.
+    # Priority: Living Mirrors (legacy, only while active) > Forever Loyal (legacy) > Extreme > other permanent challenges.
 
     def _detect_challenge_step(self):
         """Returns (step_number, meta_achievement, challenge_table) or (None, None, None).
@@ -16838,7 +17210,7 @@ $(document).ready(function(){
             for _ch in _tbl:
                 _step_name_to_table[_ch['name'].lower()] = _tbl
 
-        # 1st priority: Living Mirrors (Oct–Nov 2026) — 'mirror'/'living' in name
+        # 1st priority: Living Mirrors (LEGACY, Oct–Nov 2026; only while active) — 'mirror'/'living' in name
         meta_mirror = None
         # 2nd priority: time-limited type-12 with 'loyal'/'forever' in name (legacy)
         meta_loyal = meta_loyal_expired = None
@@ -18339,6 +18711,23 @@ $(document).ready(function(){
 
     # ==================== [S15] ARENA OPPONENT EXPORT, GAUNTLET CLEANUP, DECK OPTIMIZATION ====================
 
+    def _gauntlet_log(self, **kw):
+        """Append one line (JSON) to gauntlet_export_log.jsonl: what the arenagauntlet export decided and why.
+        Pure diagnostics, never raises. File is rotated at 10 MB."""
+        try:
+            import json as _j, time as _t
+            lf = os.path.join(SCRIPT_DIR, 'gauntlet_export_log.jsonl')
+            try:
+                if os.path.isfile(lf) and os.path.getsize(lf) > 10 * 1024 * 1024:
+                    os.replace(lf, lf + '.1')
+            except OSError:
+                pass
+            kw = {'ts': _t.strftime('%Y-%m-%d %H:%M:%S'), 'script_version': SCRIPT_VERSION, **kw}
+            with open(lf, 'a', encoding='utf-8') as f:
+                f.write(_j.dumps(kw, ensure_ascii=False) + '\n')
+        except Exception:
+            pass
+
     def _export_arena_opponent_deck(self, enemy_name, winner, battle_data, enemy_guild='', silent=False, brawl_mode=False, live_deck_str=None):
         """
         Exports opponent deck to arenagauntlet.txt
@@ -18513,10 +18902,11 @@ $(document).ready(function(){
                 eds = int(eds)
             except (ValueError, TypeError):
                 eds = 0
-            if eds > 0 and visible < (eds * 2 / 3):
-                if not silent:
-                    print(f"\n⚠ Only {visible}/{eds} enemy cards visible (<2/3) – skipping gauntlet export")
-                return
+            # Below 80 % nothing is written or replaced: a new player gets no entry, an existing entry
+            # is kept (date refreshed), even when a change (commander/dominion/cards) is detected.
+            _below = bool(eds > 0 and visible < (eds * 0.8))
+            if _below and not silent:
+                print(f"\n⚠ Only {visible}/{eds} enemy cards visible (<80%) – export only if the existing entry is outdated")
 
             # Build deck string: Commander, [Dominion,] Card1, Card2, ...
             deck_str = commander_name
@@ -18529,6 +18919,10 @@ $(document).ready(function(){
             for card_name in defender_cards:
                 deck_str += f", {card_name}"
             
+            _gl = {'enemy': enemy_name, 'guild': enemy_guild, 'mode': 'brawl' if brawl_mode else 'arena',
+                   'winner': winner, 'visible': visible, 'eds': eds, 'below_80': _below,
+                   'new_cards': len(defender_cards), 'new_commander': commander_name,
+                   'new_dominion': enemy_dominion_name}
             from datetime import datetime as _dt
             timestamp = _dt.now().strftime("%Y-%m-%d %H:%M")
             comment_line = f"//Last seen on: {timestamp}\n"
@@ -18537,6 +18931,9 @@ $(document).ready(function(){
             with _GAUNTLET_LOCK:
               # re-check file_exists inside lock (another process may have created it)
               file_exists = os.path.exists(output_file)
+              if _below and not file_exists:
+                self._gauntlet_log(decision='skipped_below_80_no_file', **_gl)
+                return
               if not file_exists:
                 # New file: write header + entry
                 with open(output_file, 'w', encoding='utf-8') as f:
@@ -18544,6 +18941,7 @@ $(document).ready(function(){
                     f.write(f"LOSS: /LOSS_.*$/\n\n")
                     f.write(comment_line)
                     f.write(new_line)
+                self._gauntlet_log(decision='written_new_file', **_gl)
                 if not silent:
                     print(f"\n💾 Known cards: {visible}/{eds}  │  Opponent deck exported to: {output_file}")
               else:
@@ -18565,6 +18963,7 @@ $(document).ready(function(){
                     for l in lines
                 )
                 if _has_guild:
+                    self._gauntlet_log(decision='skipped_guild_entry_exists', **_gl)
                     if not silent:
                         print(f"  ↷ Export skipped – GUILD entry exists for {enemy_name}")
                     return
@@ -18586,6 +18985,91 @@ $(document).ready(function(){
                             # Try full prefix match in case name itself contains underscores
                             if not existing_key_part.startswith(enemy_name):
                                 continue
+                        # Compare the seen cards with the existing entry. The enemy counts as 'changed' when the
+                        # commander or the dominion differs, or 3+ seen cards are not in the old deck. Otherwise
+                        # the old deck is still valid: keep it when it is more complete (or when we saw < 80 %),
+                        # only refresh its date.
+                        try:
+                            import re as _re5
+                            from collections import Counter as _Cnt5
+                            _cb = lambda t: _re5.sub(r'-\d+$', '', t.strip())
+                            _is_dom = lambda t: bool(_re5.match(r'(Alpha |.*Nexus)', _cb(t)))
+                            _old_parts = [x.strip() for x in rest[colon_pos + 2:].strip().split(',') if x.strip()]
+                            _new_parts = [x.strip() for x in deck_str.split(',') if x.strip()]
+                            if _old_parts and _new_parts:
+                                _o_dom = _old_parts[1] if len(_old_parts) > 1 and _is_dom(_old_parts[1]) else None
+                                _n_dom = _new_parts[1] if len(_new_parts) > 1 and _is_dom(_new_parts[1]) else None
+                                _o_cards = _Cnt5(_cb(x) for x in _old_parts[(2 if _o_dom else 1):])
+                                _n_cards = _Cnt5(_cb(x) for x in _new_parts[(2 if _n_dom else 1):])
+                                _mism = sum((_n_cards - _o_cards).values())
+                                _changed = (_cb(_old_parts[0]) != _cb(_new_parts[0])
+                                            or (_o_dom and _n_dom and _cb(_o_dom) != _cb(_n_dom))
+                                            or _mism >= 3)
+                                _gl.update(old_cards=sum(_o_cards.values()), old_commander=_old_parts[0], old_dominion=_o_dom,
+                                           mismatched_cards=sorted((_n_cards - _o_cards).elements()),
+                                           missing_from_new=sorted((_o_cards - _n_cards).elements()),
+                                           changed=bool(_changed), key=existing_key_part)
+                                # FILL-UP: same commander/dominion, this sighting is incomplete (visible < eds) and
+                                # shows 1-2 cards the old entry does not have. If they fit into the free slots of the
+                                # real deck size (eds - cards in the old entry) they are added to the old entry.
+                                # More new cards than free slots (or 3+) = deck changed, no fill-up.
+                                _free = (eds - sum(_o_cards.values())) if eds > 0 else 0
+                                _add_base = list((_n_cards - _o_cards).elements())
+                                if (not _changed) and visible < eds and 0 < len(_add_base) <= min(2, _free):
+                                    _pool = list(_new_parts[(2 if _n_dom else 1):])
+                                    _added = []
+                                    for _b in _add_base:
+                                        for _pp in _pool:
+                                            if _cb(_pp) == _b:
+                                                _added.append(_pp); _pool.remove(_pp); break
+                                    if len(_added) == len(_add_base):
+                                        lines[i] = line.rstrip('\n') + ', ' + ', '.join(_added) + '\n'
+                                        if i > 0 and lines[i-1].startswith("//Last seen on:"):
+                                            lines[i-1] = comment_line
+                                        self._gauntlet_log(decision='merged_complete', added_cards=_add_base,
+                                                           free_slots=_free, old_deck=rest[colon_pos + 2:].strip(),
+                                                           new_deck=lines[i][len(pfx)+len(existing_key_part)+2:].strip(), **_gl)
+                                        if not silent:
+                                            print(f"\n  ➕ Known cards: {visible}/{eds}  │  {existing_key_part}: old entry completed "
+                                                  f"with {len(_added)} new card(s): {', '.join(_add_base)}")
+                                        replaced = True
+                                        break
+                                # Commander and dominion are always fully visible, so they are updated in the entry
+                                # whatever the number of seen cards; below 80 % the old cards stay as filler (from 80 % the whole entry is replaced).
+                                _cd_diff = (_cb(_old_parts[0]) != _cb(_new_parts[0])
+                                            or (_o_dom and _n_dom and _cb(_o_dom) != _cb(_n_dom)))
+                                if _cd_diff and _below:
+                                    _dom_w = _n_dom or _o_dom
+                                    _cards_w = _old_parts[(2 if _o_dom else 1):]
+                                    _parts_w = [_new_parts[0]] + ([_dom_w] if _dom_w else []) + _cards_w
+                                    lines[i] = f"{pfx}{existing_key_part}: {', '.join(_parts_w)}\n"
+                                    if i > 0 and lines[i-1].startswith("//Last seen on:"):
+                                        lines[i-1] = comment_line
+                                    self._gauntlet_log(decision='updated_cmd_dom_cards_kept',
+                                                       old_deck=rest[colon_pos + 2:].strip(),
+                                                       new_deck=', '.join(_parts_w), **_gl)
+                                    if not silent:
+                                        print(f"\n  ⚠ Known cards: {visible}/{eds}  │  {existing_key_part}: commander/dominion changed -> "
+                                              f"updated in the entry, old cards kept as filler")
+                                    replaced = True
+                                    break
+                                if _below or (not _changed and len(_old_parts) > len(_new_parts)):
+                                    self._gauntlet_log(decision='kept_existing', **_gl)
+                                    if i > 0 and lines[i-1].startswith("//Last seen on:"):
+                                        lines[i-1] = comment_line
+                                    if not silent:
+                                        print(f"\n  ↷ Known cards: {visible}/{eds}  │  {existing_key_part}: kept existing entry "
+                                              f"({len(_old_parts)} vs {len(_new_parts)} cards, {'below 80 %' if _below else 'no change detected'}), date refreshed")
+                                    replaced = True
+                                    break
+                                self._gauntlet_log(decision='replaced_changed' if _changed else 'updated_same_or_better',
+                                                   old_deck=(rest[colon_pos + 2:].strip() if _changed else None),
+                                                   new_deck=(deck_str if _changed else None), **_gl)
+                                if _changed and not silent:
+                                    print(f"\n  ⚠ {existing_key_part}: enemy changed his deck "
+                                          f"(commander/dominion differ or {_mism} cards not in the old deck) – entry replaced")
+                        except Exception:
+                            pass
                         # Matched. If new entry has no guild but existing one does, keep existing guild.
                         if not enemy_guild and '_' in existing_key_part:
                             # Preserve the guild from the existing entry
@@ -18609,7 +19093,11 @@ $(document).ready(function(){
                     if replaced:
                         break
                 
+                if not replaced and _below:
+                    self._gauntlet_log(decision='skipped_below_80_new_player', **_gl)
+                    return
                 if not replaced:
+                    self._gauntlet_log(decision='written_new_player', **_gl)
                     lines.append(comment_line)
                     lines.append(new_line)
                     if not silent:
@@ -19576,17 +20064,9 @@ $(document).ready(function(){
 
         # ── Target selection mode (Arena only) ───────────────────────
         if mode == 'arena':
-            print("\n  Target selection mode:")
-            print("  [1]  Default  (known deck ≥30% -> unknown -> best known)")
-            print("  [2]  Focus on unknown decks  (unknown first, then default)")
-            _tm_inp = input_with_esc("  Selection (Enter=default): ", allow_empty=True)
-            if _tm_inp is None:
-                return
-            _ma_focus_unknown = _tm_inp.strip() == '2'
-            if _ma_focus_unknown:
-                print("  ✓ Mode: Focus on unknown decks")
-            else:
-                print("  ✓ Mode: Default")
+            # Always focus on unknown decks (same as F→28) - no prompt anymore
+            _ma_focus_unknown = True
+            print("  ✓ Mode: Focus on unknown decks (fixed)")
         else:
             _ma_focus_unknown = False
 
@@ -19615,30 +20095,38 @@ $(document).ready(function(){
                     _account_attempts += 1
                     if _account_attempts > 1:
                         print(f"\n  🔄  Retrying {nick} (attempt {_account_attempts}/{_MAX_NET_RETRIES + 1})...")
+                    stats = None   # reset per account: a skipped account (skip_guildwar / skip_brawl) must not re-use the previous account's stats
                     try:
                         tmp_cmd = TyrantCommander(sf)
                         tmp_cmd.tuo_threads   = self.tuo_threads
                         tmp_cmd.tuo_order_mode = getattr(self, 'tuo_order_mode', 'ordered')
-                        tmp_cmd.initialize(verbose=False)
+                        _init_ok = tmp_cmd.initialize(verbose=False)
+                        if mode == 'arena' and not _init_ok:
+                            # same as F→28: no login data -> skip account
+                            print("  ✗ Login failed")
+                            break
                         active_slot = str(tmp_cmd.init_data.get('user_data', {}).get('active_deck', ''))
                         if active_slot:
                             print(f"  ✓ Using active deck slot {active_slot}")
                         else:
                             print("  ⚠ Could not determine active deck slot")
                         if mode == 'arena':
-                            # ── Loyal Challenge deck adjustment ───────────────
-                            _ch_step, _, _ch_table = tmp_cmd._detect_challenge_step()
-                            _ch_orig_ids = _ch_orig_cmdr = None
-                            if _ch_step:
-                                _ch_cd = tmp_cmd._load_card_data_with_rarity() or {}
-                                _ch_orig_ids, _ch_orig_cmdr = tmp_cmd._apply_challenge_deck(_ch_step, _ch_cd, challenge_table=_ch_table)
-                                if _ch_orig_ids:
-                                    tmp_cmd.initialize(verbose=False)
-                            try:
-                                stats = tmp_cmd.live_sim_battle(skip_deck_select=True, combat_log=_ma_combat_log, focus_unknown=_ma_focus_unknown)
-                            finally:
-                                if _ch_orig_ids:
-                                    tmp_cmd._restore_challenge_deck(_ch_orig_ids, _ch_orig_cmdr)
+                            # Same arena phase as F→28: no stamina -> no deck swap at all;
+                            # the Loyal Challenge deck is applied/verified/restored INSIDE
+                            # live_sim_battle (right before the first battle) and the
+                            # challenge progress check/analysis is active.
+                            _stamina = int(tmp_cmd.init_data.get('user_data', {}).get('stamina', 0))
+                            if _stamina > 0:
+                                _ch_step, _, _ch_table = tmp_cmd._detect_challenge_step()
+                                _ch_card_data = (tmp_cmd._load_card_data_with_rarity() or {}) if _ch_step else {}
+                                stats = tmp_cmd.live_sim_battle(skip_deck_select=True,
+                                                                combat_log=_ma_combat_log,
+                                                                focus_unknown=_ma_focus_unknown,
+                                                                challenge_step=_ch_step or None,
+                                                                challenge_card_data=_ch_card_data or None,
+                                                                challenge_table=_ch_table or None)
+                            else:
+                                print("  [ARENA]  skipped (stamina=0)")
                             # Restore original active deck if changed
                             if active_slot:
                                 try:
@@ -28547,6 +29035,11 @@ def interactive_menu():
     
     if not commander.initialize(verbose=True):  # Only at first time verbose
         print("Aborted due to initialization error")
+        print("  (possible causes: server overloaded / throttling / temporary ban – see 'Server answer' above and api_errors.log)")
+        try:
+            input("\n[ENTER] to continue...")
+        except Exception:
+            pass
         return
     
     # Auto-check daily bonus on startup
