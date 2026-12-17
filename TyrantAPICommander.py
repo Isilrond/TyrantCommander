@@ -147,7 +147,7 @@ if DEBUG_MODE:
 
 # Script version: written into every combat log, so old logs can be told apart from fixed behaviour.
 # Format YYYY.MM.DD-N; raise it with every behaviour change.
-SCRIPT_VERSION = "2026.11.21-49"
+SCRIPT_VERSION = "2026.12.17-69"
 # Forecast = flex value of the card that is played (known before the card is played). When it differs from
 # the reorder forecast by at least this many points, the turn gets a marker in the log and on the console.
 FORECAST_DIFF_FLAG = 40
@@ -954,6 +954,10 @@ def is_fusion_available(card_id):
 # ---------- Fusion-Material-Gruppen (for ownedcards.txt) ----------
 # Pattern: Wildcard at end, is checked with str.startswith() checked
 
+# Fusion results that "Fuse all maxed cards" builds although a recipe ingredient is a
+# protected base card (e.g. Vindicator Reactor). Needed as required cards in PVP challenges.
+FUSION_AUTO_ALLOW_RESULTS = ["Gilian Shardkeeper"]
+
 FUSION_GROUPS = [
     ("Vindicator Reactors",      ["Vindicator Reactor"]),
     ("Bloodthirsty base fusion", ["Draconian Queen", "Smog Tank", "Blight Crusher",
@@ -1059,13 +1063,52 @@ PLEASE_WAIT_LOCK_NAME = 'PLEASE_WAIT.lock'
 def _please_wait_lock_path():
     return os.path.join(SCRIPT_DIR, PLEASE_WAIT_LOCK_NAME)
 
+DISCORD_WEBHOOK_FILE = 'discord_webhook.txt'   # one line: the Discord webhook URL (optional; missing file = no message)
+
+def _send_discord_notice(text):
+    """Post a short message to the Discord webhook from discord_webhook.txt (next to the script).
+    Best effort: no file / no network / any error is ignored, 5 s timeout, never raises."""
+    try:
+        _wf = os.path.join(SCRIPT_DIR, DISCORD_WEBHOOK_FILE)
+        if not os.path.isfile(_wf):
+            return False
+        _url = ''
+        with open(_wf, 'r', encoding='utf-8') as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if _line and not _line.startswith('#'):
+                    _url = _line
+                    break
+        if not _url.lower().startswith('https://'):
+            return False
+        import json as _jn, urllib.request as _ur
+        _body = _jn.dumps({'content': text[:1900]}).encode('utf-8')
+        # Discord rejects the default Python user agent -> own one
+        _rq = _ur.Request(_url, data=_body, method='POST',
+                          headers={'Content-Type': 'application/json', 'User-Agent': 'TyrantAPICommander/1.0'})
+        with _ur.urlopen(_rq, timeout=5) as _rs:
+            return 200 <= getattr(_rs, 'status', 200) < 300
+    except Exception:
+        return False
+
 def _create_please_wait_lock(account, api_msg, server_msg):
-    """Create the lock file (atomic, first instance wins). It is deleted manually by the user."""
+    """Create the lock file (atomic, first instance wins). It is deleted manually by the user.
+    The instance that creates the file also sends one Discord message (see discord_webhook.txt)."""
     try:
         import json as _jl
         with open(_please_wait_lock_path(), 'x', encoding='utf-8') as _f:
             _jl.dump({'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'account': account,
                       'api_call': api_msg, 'server_message': server_msg}, _f, indent=2)
+        try:
+            import socket as _sk
+            _host = _sk.gethostname()
+        except Exception:
+            _host = '?'
+        _send_discord_notice(
+            "\u26d4 **PLEASE_WAIT.lock created** - all instances stop\n"
+            f"```\nTime:    {time.strftime('%Y-%m-%d %H:%M:%S')}\nAccount: {account}\n"
+            f"Call:    {api_msg}\nServer:  {server_msg}\nPC:      {_host}\n```\n"
+            f"Delete the file manually when the limit is over: `{_please_wait_lock_path()}`")
     except FileExistsError:
         pass
     except Exception:
@@ -1772,7 +1815,7 @@ $(document).ready(function(){
                 print(f"  ✗ {nick}: {e}")
         print(f"\n  Total cleared: {cleared} entries across all accounts")
 
-    def play_highest_mission_loop(self, silent=False, probe_only=False):
+    def play_highest_mission_loop(self, silent=False, probe_only=False, delay=10.0):
         """
         Plays the highest mission without ★★★ in auto+skip mode until energy
         is depleted.
@@ -2097,7 +2140,7 @@ $(document).ready(function(){
                     print(f"  [{run:>3}] {icon} {stars}{star_change:<8}"
                           f"+{gold:<5} ⚡{energy_before}->{energy_after}")
 
-                time.sleep(2.0)
+                time.sleep(delay)
 
         except KeyboardInterrupt:
             if not silent:
@@ -2310,6 +2353,7 @@ $(document).ready(function(){
         import xml.etree.ElementTree as _ET
         fusion_file = os.path.join(SCRIPT_DIR, 'fusion_recipes_cj2.xml')
         recipes = {}   # result_card_id -> list of ingredient card_ids (usually 2× same)
+        recipe_nums = {}   # result_card_id -> {ingredient card_id: number needed}
         if os.path.isfile(fusion_file):
             try:
                 tree = _ET.parse(fusion_file)
@@ -2323,9 +2367,23 @@ $(document).ready(function(){
                               if r.get('card_id')]
                     if ingr:
                         recipes[res_id] = ingr
+                        recipe_nums[res_id] = {}
+                        for r in recipe.findall('resource'):
+                            if r.get('card_id'):
+                                recipe_nums[res_id][int(r.get('card_id'))] = int(r.get('number') or 1)
             except Exception as e:
                 print(f"  ✗ Could not load fusion recipes: {e}")
                 return
+
+        # Results on the allow list (FUSION_AUTO_ALLOW_RESULTS) are built by their own step below
+        _allow_names = {n.lower() for n in FUSION_AUTO_ALLOW_RESULTS}
+        _allow_recipes = {}   # result_id -> {ingredient_id: number}
+        for _rid, _need in recipe_nums.items():
+            _ri = card_data.get(_rid, {})
+            _rn = _ri.get('name', '') if isinstance(_ri, dict) else ''
+            if _rn.lower().rsplit('-', 1)[0].strip() in _allow_names:
+                _allow_recipes[_rid] = _need
+        _allow_failed = set()
 
         # Build ingredient_id -> result_id lookup
         ingr_to_result = {}
@@ -2358,7 +2416,7 @@ $(document).ready(function(){
             if any(ingr_id in _base_fusion_ids for ingr_id in ingrs):
                 _skip_t1_product_ids.add(res_id)
                 res_info = card_data.get(res_id, {})
-                if isinstance(res_info, dict):
+                if isinstance(res_info, dict) and res_id not in _allow_recipes:
                     _skip_base_names.add(res_info.get('name', '').lower())
 
         print(f"\n{'='*60}")
@@ -2372,6 +2430,34 @@ $(document).ready(function(){
         while changed:
             changed = False
             user_cards = self.init_data.get('user_cards', {})
+
+            # Allow-listed results (e.g. Gilian Shardkeeper = Vindicator Reactor + 2x Gil's Shard)
+            for _rid, _need in _allow_recipes.items():
+                if _rid in _allow_failed:
+                    continue
+                _can = all(
+                    int(user_cards.get(str(_iid), {}).get('num_owned', 0))
+                    - int(user_cards.get(str(_iid), {}).get('num_used', 0)) >= _n
+                    for _iid, _n in _need.items())
+                if not _can:
+                    continue
+                _ri = card_data.get(_rid, {})
+                _rn = _ri.get('name', f'ID {_rid}') if isinstance(_ri, dict) else f'ID {_rid}'
+                print(f"\n  🔨 Fusing {_rn} (allow list)  ←  " + ", ".join(
+                    f"{_n}x {card_data.get(_iid, {}).get('name', _iid) if isinstance(card_data.get(_iid, {}), dict) else _iid}"
+                    for _iid, _n in _need.items()))
+                _res = self.api.call('fuseCard', card_id=_rid)
+                if not _res or _res.get('result') not in (True, 1, '1', 'true'):
+                    print(f"  ✗ Fusion failed: {_res}")
+                    _allow_failed.add(_rid)
+                    continue
+                print(f"  ✓ Fused → {_rn}")
+                total_fused += 1
+                changed = True
+                self.initialize(verbose=False)
+                break
+            if changed:
+                continue
 
             for cid_str, entry in sorted(user_cards.items()):
                 cid      = int(cid_str)
@@ -2817,9 +2903,10 @@ $(document).ready(function(){
                   f"{session_battles - session_wins} losses")
             print(f"{'='*65}")
 
-    def play_first_quest_mission_loop(self):
+    def play_first_quest_mission_loop(self, delay=0.5):
         """
         Silently plays the first available quest mission until energy is depleted.
+        delay: pause in seconds after each mission run (default 0.5; D→28 uses 10).
         Switches to Slot 6 (Mission deck) before starting and restores the
         original active deck after completing.
         Returns (wins, losses, gold_total).
@@ -2876,7 +2963,7 @@ $(document).ready(function(){
             # ── Restore deck slot before fallback ────────────────────
             if _slot6_exists and _prev_slot_m != MISSION_SLOT:
                 self.api.call('setActiveDeck', deck_id=_prev_slot_m)
-            return self.play_highest_mission_loop()
+            return self.play_highest_mission_loop(delay=delay)
 
         selected   = missions[0]
         mission_id = selected['mission_id']
@@ -2939,7 +3026,7 @@ $(document).ready(function(){
             gold_total += gold
             icon = "✓" if won else "✗"
             print(f"    [{run:>3}] {icon}  Energy: {energy}  Gold: +{gold}")
-            time.sleep(0.5)
+            time.sleep(delay)
 
         # ── Restore original deck slot ────────────────────────────────────────
         if _slot6_exists and _prev_slot_m != MISSION_SLOT:
@@ -3620,6 +3707,7 @@ $(document).ready(function(){
             ("faction_wars_fp3.xml",    base_url + "faction_wars_fp3.xml"),
             ("event_box.xml",           base_url + "event_box.xml"),
             ("conquest.xml",            base_url + "conquest.xml"),
+            ("campaigns_f22.xml",       base_url + "campaigns_f22.xml"),
             ("mini_packs_36i.xml",      base_url + "mini_packs_36i.xml"),
             ("assetbundles5_4_2.xml",   base_url + "assetbundles5_4_2.xml"),
             ("assetbundles4_6.xml",     base_url + "assetbundles4_6.xml"),
@@ -5819,11 +5907,9 @@ $(document).ready(function(){
             # Build first-token index for guild entries (handles guild-switch cases
             # where both WIN_/LOSS_ and GUILD_ have different guild suffixes,
             # e.g. WIN_chareganma_Savatage vs GUILD_chareganma_TheStrippers)
-            guild_tokens = {}
-            for G in guild_inners:
-                token = G.split('_')[0]
-                if token:
-                    guild_tokens.setdefault(token, []).append(G)
+            # (2026.11.21-55: compare the full player name without the guild suffix, not just the first
+            #  '_' segment - names like Player_1344213366 and Player_9348924185 share the first segment.)
+            guild_bases = {G.rsplit('_', 1)[0] for G in guild_inners if '_' in G}
 
             to_remove = set()
             for idx, line in enumerate(lines):
@@ -5839,8 +5925,8 @@ $(document).ready(function(){
                         break
                 # First-token fallback: both have different guild suffixes
                 if not matched:
-                    w_token = W.split('_')[0]
-                    if w_token and w_token in guild_tokens:
+                    # W itself (guildless name) or W without its last segment (old guild after a guild switch)
+                    if W in guild_bases or ('_' in W and W.rsplit('_', 1)[0] in guild_bases):
                         matched = True
                 if matched:
                     to_remove.add(idx)
@@ -9735,7 +9821,7 @@ $(document).ready(function(){
                         energy = int(tmp.init_data.get('user_data', {}).get('energy', 0))
                         if energy > 0:
                             print("\n  [QUEST]")
-                            tmp.play_first_quest_mission_loop()
+                            tmp.play_first_quest_mission_loop(delay=10)
                         else:
                             print("  [QUEST]  skipped (energy=0)")
 
@@ -10601,11 +10687,12 @@ $(document).ready(function(){
             # Use first-token comparison to find GUILD_ entries for same player even when
             # matches already contains a WIN_/LOSS_ entry (different guild suffix).
             if not any(m.startswith('GUILD_') for m in matches):
-                name_token = name_part.split('_')[0]
+                _name_bases = {name_part} | ({name_part.rsplit('_', 1)[0]} if '_' in name_part else set())
                 for k in list(entries.keys()):
                     if k not in matches and k.startswith('GUILD_'):
-                        k_token = k[len('GUILD_'):].split('_')[0]
-                        if k_token == name_token:
+                        k_inner2 = k[len('GUILD_'):]
+                        k_base = k_inner2.rsplit('_', 1)[0] if '_' in k_inner2 else k_inner2
+                        if k_base in _name_bases:
                             matches.append(k)
             return matches
 
@@ -10815,9 +10902,8 @@ $(document).ready(function(){
             if k.startswith('GUILD_'):
                 inner = k[len('GUILD_'):]
                 guild_inners_post.add(inner)
-                token = inner.split('_')[0]
-                if token:
-                    guild_tokens_post.setdefault(token, []).append(k)
+                if '_' in inner:
+                    guild_tokens_post.setdefault(inner.rsplit('_', 1)[0], []).append(k)
 
         _shadowed = []
         for k in list(main_entries.keys()):
@@ -10829,8 +10915,7 @@ $(document).ready(function(){
             matched = any(G == W or G.startswith(W + '_') or W.startswith(G + '_')
                           for G in guild_inners_post)
             if not matched:
-                w_token = W.split('_')[0]
-                if w_token and w_token in guild_tokens_post:
+                if W in guild_tokens_post or ('_' in W and W.rsplit('_', 1)[0] in guild_tokens_post):
                     matched = True
             if matched:
                 _shadowed.append(k)
@@ -10847,7 +10932,8 @@ $(document).ready(function(){
         guild_by_token_post = defaultdict(list)
         for k in list(main_entries.keys()):
             if k.startswith('GUILD_'):
-                token = k[len('GUILD_'):].split('_')[0]
+                _gi = k[len('GUILD_'):]
+                token = _gi.rsplit('_', 1)[0] if '_' in _gi else _gi
                 if token:
                     guild_by_token_post[token].append(k)
         _guild_dupes = []
@@ -18980,11 +19066,15 @@ $(document).ready(function(){
                             continue
                         existing_key_part = rest[:colon_pos]  # "PlayerName_Guild" or "PlayerName"
                         # Normalize: strip guild suffix for comparison
-                        existing_name = existing_key_part.split('_')[0] if '_' in existing_key_part else existing_key_part
-                        if existing_name != enemy_name:
-                            # Try full prefix match in case name itself contains underscores
-                            if not existing_key_part.startswith(enemy_name):
-                                continue
+                        # Same player = key is the name itself or name + '_' + guild (exact; a plain startswith would
+                        # also match other players whose name begins with this name).
+                        if not (existing_key_part == enemy_name or existing_key_part.startswith(enemy_name + '_')):
+                            continue
+                        # Key to write back: carries the current guild when the enemy has one (also when the deck
+                        # itself is kept / merged), otherwise the existing key stays.
+                        _nk = existing_key_part
+                        if enemy_guild and existing_key_part != entry_key:
+                            _nk = entry_key
                         # Compare the seen cards with the existing entry. The enemy counts as 'changed' when the
                         # commander or the dominion differs, or 3+ seen cards are not in the old deck. Otherwise
                         # the old deck is still valid: keep it when it is more complete (or when we saw < 80 %),
@@ -19023,12 +19113,12 @@ $(document).ready(function(){
                                             if _cb(_pp) == _b:
                                                 _added.append(_pp); _pool.remove(_pp); break
                                     if len(_added) == len(_add_base):
-                                        lines[i] = line.rstrip('\n') + ', ' + ', '.join(_added) + '\n'
+                                        lines[i] = f"{pfx}{_nk}: " + rest[colon_pos + 2:].rstrip('\n') + ', ' + ', '.join(_added) + '\n'
                                         if i > 0 and lines[i-1].startswith("//Last seen on:"):
                                             lines[i-1] = comment_line
                                         self._gauntlet_log(decision='merged_complete', added_cards=_add_base,
                                                            free_slots=_free, old_deck=rest[colon_pos + 2:].strip(),
-                                                           new_deck=lines[i][len(pfx)+len(existing_key_part)+2:].strip(), **_gl)
+                                                           new_deck=lines[i].split(': ', 1)[1].strip(), **_gl)
                                         if not silent:
                                             print(f"\n  ➕ Known cards: {visible}/{eds}  │  {existing_key_part}: old entry completed "
                                                   f"with {len(_added)} new card(s): {', '.join(_add_base)}")
@@ -19042,7 +19132,7 @@ $(document).ready(function(){
                                     _dom_w = _n_dom or _o_dom
                                     _cards_w = _old_parts[(2 if _o_dom else 1):]
                                     _parts_w = [_new_parts[0]] + ([_dom_w] if _dom_w else []) + _cards_w
-                                    lines[i] = f"{pfx}{existing_key_part}: {', '.join(_parts_w)}\n"
+                                    lines[i] = f"{pfx}{_nk}: {', '.join(_parts_w)}\n"
                                     if i > 0 and lines[i-1].startswith("//Last seen on:"):
                                         lines[i-1] = comment_line
                                     self._gauntlet_log(decision='updated_cmd_dom_cards_kept',
@@ -19055,6 +19145,8 @@ $(document).ready(function(){
                                     break
                                 if _below or (not _changed and len(_old_parts) > len(_new_parts)):
                                     self._gauntlet_log(decision='kept_existing', **_gl)
+                                    if _nk != existing_key_part:
+                                        lines[i] = f"{pfx}{_nk}: " + rest[colon_pos + 2:]
                                     if i > 0 and lines[i-1].startswith("//Last seen on:"):
                                         lines[i-1] = comment_line
                                     if not silent:
@@ -21153,7 +21245,11 @@ $(document).ready(function(){
         print(f"\n{'='*65}")
         print(f"  Done - {ok} ✓  {failed} ✗  {skipped} skipped")
 
-    def update_deck_from_import(self):
+    def update_best_deck_from_import(self):
+        """Own menu entry: every account gets the best deck of the import file that it can field."""
+        return self.update_deck_from_import(best_mode=True)
+
+    def update_deck_from_import(self, best_mode=False):
         """
         Reads a TUO result file from the import folder, lets the user pick the file
         and target slot, then sets the optimized deck for each matched account.
@@ -21180,7 +21276,7 @@ $(document).ready(function(){
             return
 
         print(f"\n{'='*60}")
-        print("  UPDATE DECK FROM IMPORT FILE")
+        print("  BEST DECK FROM IMPORT FILE" if best_mode else "  UPDATE DECK FROM IMPORT FILE")
         print(f"{'='*60}")
         print("\n  Available files:")
         for i, f in enumerate(txt_files, 1):
@@ -21231,6 +21327,24 @@ $(document).ready(function(){
 
         print(f"  ✓ Parsed {len(parsed)} deck(s) from file")
 
+        # Same lines once more, this time with the score (needed for the 'best buildable deck' mode)
+        pool_rows = []
+        _pat_score = _re_imp.compile(
+            r'^([^\n:]+?)\s*:\s+Optimized Deck:.*?\$[\d.]+'
+            r'(?:\s*\([^)]*\))*'
+            r'\s*([\d.]+)'
+            r'(?:\s*\[[^\]]*\])?'
+            r'\s*:\s*(.+)$',
+            _re_imp.MULTILINE
+        )
+        for m in _pat_score.finditer(content):
+            try:
+                _sc = float(m.group(2))
+            except ValueError:
+                continue
+            if ',' in m.group(3):
+                pool_rows.append({'acc': m.group(1).strip(), 'score': _sc, 'deck': m.group(3).strip()})
+
         # ── Slot selection ────────────────────────────────────────────────────
         print("\n  Target deck slot:")
         print("  1  Arena     2  Brawl     3  Arena Defense")
@@ -21242,6 +21356,10 @@ $(document).ready(function(){
         if slot not in ('1', '2', '3', '4', '5', '6'):
             print("  ✗ Invalid slot")
             return
+
+        # best_mode (own menu entry): every account gets the best deck of the file that it can field
+        # (own cards, fusion and level-ups; commander + dominion must be owned). Default: own deck per account.
+        _best_mode = bool(best_mode)
 
         # ── Load card data for name→ID resolution ─────────────────────────────
         card_data = self._load_card_data()
@@ -21290,6 +21408,13 @@ $(document).ready(function(){
                           if not os.path.basename(f).startswith('settings_TEMPLATE')]
         settings_files = sorted({os.path.normpath(f): f for f in settings_files}.values())
 
+        if _best_mode:
+            _new_parsed = self._plan_best_import_decks(pool_rows, parsed, settings_files, resolve_name)
+            if _new_parsed is None:
+                print("  Cancelled - nothing changed.")
+                return
+            parsed = _new_parsed
+
         print(f"\n{'='*60}")
         print(f"  Updating Slot {slot} for matched accounts...")
         print(f"{'='*60}")
@@ -21297,6 +21422,7 @@ $(document).ready(function(){
         ok = 0; failed = 0; skipped = 0; no_match = 0
         _imp_used_ids = set()   # card IDs placed in decks by this import
         incomplete = []   # accounts that failed due to insufficient SP
+        _imp_results = []   # (account, status, detail) for the summary at the end
         for sf in settings_files:
             nick = os.path.basename(sf).replace('settings_', '').replace('.json', '')
             try:
@@ -21349,9 +21475,11 @@ $(document).ready(function(){
             if not commander_id:
                 print(f"  ✗  {kong} [{raw_name}]: could not resolve commander")
                 failed += 1
+                _imp_results.append((kong, 'FAILED', 'commander could not be resolved'))
                 continue
             if unresolved:
                 print(f"  ⚠  {kong}: unresolved — {', '.join(unresolved)}")
+            _unres_note = f"unresolved cards: {', '.join(unresolved)}" if unresolved else ''
 
             # Login, check inventory, resolve missing, then save
             try:
@@ -21359,11 +21487,44 @@ $(document).ready(function(){
                 if not tmp.initialize(verbose=False):
                     print(f"  ✗  {kong}: login failed")
                     failed += 1
+                    _imp_results.append((kong, 'FAILED', 'login failed'))
                     continue
 
                 # ── Inventory check ───────────────────────────────────────────
                 user_cards = tmp.init_data.get('user_cards', {})
                 from collections import Counter as _Counter
+                if _best_mode:
+                    # Commander / dominion of the deck line not owned at that level: never build / reset them,
+                    # the deck is still set - with the commander / dominion currently set in this slot of the account
+                    _cur_slot = (tmp.init_data.get('user_decks', {}) or {})
+                    _cur_slot = _cur_slot.get(str(slot)) or _cur_slot.get(slot) or {}
+
+                    def _own1(_c):
+                        try:
+                            return bool(_c) and str(_c) != '0' and int((user_cards.get(str(_c)) or {}).get('num_owned', 0)) >= 1
+                        except (TypeError, ValueError):
+                            return False
+
+                    def _cn(_c):
+                        _i = card_data.get(int(_c), card_data.get(_c, {})) if _c else {}
+                        if not isinstance(_i, dict) or not _i.get('name'):
+                            return f'ID_{_c}'
+                        return f"{_i['name']}-{_i['level']}" if _i.get('level') else _i['name']
+
+                    _kept_cd = []
+                    if commander_id and not _own1(commander_id) and _own1(_cur_slot.get('commander_id')):
+                        _kept_cd.append(f"{_cn(commander_id)} -> {_cn(_cur_slot.get('commander_id'))}")
+                        commander_id = type(commander_id)(_cur_slot.get('commander_id'))
+                    if dominion_id and not _own1(dominion_id):
+                        if _own1(_cur_slot.get('dominion_id')):
+                            _kept_cd.append(f"{_cn(dominion_id)} -> {_cn(_cur_slot.get('dominion_id'))}")
+                            dominion_id = type(dominion_id)(_cur_slot.get('dominion_id'))
+                        elif str(_cur_slot.get('dominion_id') or '0') == '0':
+                            _kept_cd.append(f"{_cn(dominion_id)} -> (no dominion)")
+                            dominion_id = None
+                    if _kept_cd:
+                        print(f"  ℹ  {kong}: commander/dominion not owned at that level - slot's own kept: {'; '.join(_kept_cd)}")
+                        _unres_note = ' | '.join(x for x in [_unres_note, 'cmd/dom kept: ' + '; '.join(_kept_cd)] if x)
                 needed = _Counter()
                 if commander_id:
                     needed[commander_id] += 1
@@ -21386,6 +21547,17 @@ $(document).ready(function(){
                             'deficit': cnt - owned,
                         })
 
+                if _best_mode and missing_cards:
+                    # best-deck mode never builds / resets a commander or dominion
+                    _cd_miss = [m for m in missing_cards if m['card_id'] in (commander_id, dominion_id)]
+                    if _cd_miss:
+                        _cd_txt = ', '.join(m['name'] for m in _cd_miss)
+                        print(f"  ✗  {kong}: commander/dominion not owned at that level ({_cd_txt}) - old deck kept")
+                        incomplete.append(kong)
+                        failed += 1
+                        _imp_results.append((kong, 'INCOMPLETE', f"old deck kept - commander/dominion not owned at that level: {_cd_txt}"))
+                        continue
+
                 if missing_cards:
                     print(f"  ⚠  {kong}: {len(missing_cards)} missing card type(s) — running Resolution Assistant")
                     resolved = tmp._resolve_missing_cards(
@@ -21393,13 +21565,18 @@ $(document).ready(function(){
                         commander_id, dominion_id, card_ids,
                         auto_confirm=True
                     )
+                    _miss_txt = ', '.join(f"{m['name']} x{m['deficit']}" for m in missing_cards[:6])
+                    if len(missing_cards) > 6:
+                        _miss_txt += f" (+{len(missing_cards) - 6} more)"
                     if not resolved:
                         print(f"  ✗  {kong}: incomplete (insufficient SP or build error)")
                         incomplete.append(kong)
                         failed += 1
+                        _imp_results.append((kong, 'INCOMPLETE', f"old deck kept - could not build (SP / build error); missing: {_miss_txt}"))
                         continue
                     ok += 1
                     _imp_used_ids.update(int(c) for c in [commander_id, dominion_id, *card_ids] if c)
+                    _imp_results.append((kong, 'OK (built)', ' | '.join(x for x in [f"built: {_miss_txt}", _unres_note] if x)))
                     continue  # _resolve_missing_cards already saved the deck
 
                 cards_json = _json.dumps(
@@ -21414,12 +21591,15 @@ $(document).ready(function(){
                     print(f"  ✓  {kong}: Slot {slot} updated")
                     ok += 1
                     _imp_used_ids.update(int(c) for c in [commander_id, dominion_id, *card_ids] if c)
+                    _imp_results.append((kong, 'OK', _unres_note))
                 else:
                     print(f"  ✗  {kong}: API error")
                     failed += 1
+                    _imp_results.append((kong, 'FAILED', f"API error on setDeckCards ({result})"[:160]))
             except Exception as e:
                 print(f"  ✗  {kong}: {e}")
                 failed += 1
+                _imp_results.append((kong, 'FAILED', f"error: {e}"[:160]))
 
         print(f"\n{'─'*60}")
         print(f"  Done — {ok} ✓  {failed} ✗  {skipped} skipped  {no_match} no match in file")
@@ -21445,6 +21625,420 @@ $(document).ready(function(){
             print(f"\n  ⚠ Incomplete (insufficient SP after 10 workflow loops):")
             for _acc in incomplete:
                 print(f"     • {_acc}")
+
+        # ── Summary at a glance ───────────────────────────────────────────────
+        _plan_info = getattr(self, '_import_plan_info', {}) if _best_mode else {}
+        if _imp_results:
+            print(f"\n{'='*78}")
+            print(f"  SUMMARY - Slot {slot}" + ("  (best buildable deck per account)" if _best_mode else ""))
+            print(f"{'='*78}")
+            print(f"  {'Account':<18}{'Result':<12}" + (f"{'old':>7}{'new':>7}  {'deck from':<16}" if _best_mode else "") + "Note")
+            print("  " + "-" * 76)
+            for _acc, _st, _dt in sorted(_imp_results, key=lambda r: (r[1].startswith('OK'), r[0].lower())):
+                _n = ''.join(c if c.isalnum() or c in '-_' else '' for c in _acc).lower()
+                _pi = _plan_info.get(_n)
+                if _best_mode:
+                    _o = f"{_pi[0]:.1f}" if _pi and _pi[0] is not None else '-'
+                    _nw = (f"{_pi[1]:.1f}" + ('~' if len(_pi) > 3 and _pi[3] else '')) if _pi and _pi[1] is not None else '-'
+                    _src = (_pi[2] if _pi else '-')[:15]
+                    print(f"  {_acc:<18}{_st:<12}{_o:>7}{_nw:>7}  {_src:<16}{_dt}")
+                else:
+                    print(f"  {_acc:<18}{_st:<12}{_dt}")
+            _probs = [r for r in _imp_results if not r[1].startswith('OK') or r[2].startswith('unresolved') or 'unresolved cards' in r[2]]
+            print(f"\n  {len([r for r in _imp_results if r[1].startswith('OK')])} OK, {len(_probs)} with a problem / note, "
+                  f"{no_match} not in file, {skipped} skipped (disabled)")
+            if _probs:
+                print("\n  PROBLEMS:")
+                for _acc, _st, _dt in sorted(_probs, key=lambda r: r[1]):
+                    print(f"   • {_acc} [{_st}]: {_dt}")
+            print(f"{'='*78}")
+
+    def _plan_best_import_decks(self, pool_rows, parsed, settings_files, resolve_name):
+        """
+        Best-deck mode of the deck import: every account gets the highest-scoring deck of the import file
+        that it can field. Commander and dominion are taken from the source deck only when the account owns
+        them at exactly the same level; otherwise the account's own commander / dominion from the file is kept
+        (nothing is built or reset for them). Normal cards count when the
+        account owns them (any level -> level-up with SP) or can fuse them from the recipe ingredients
+        (several steps deep). No SP limit; the plan shows the SP need per account.
+        Cost does not matter: the best-ranked deck that can be fielded is taken (fusions / level-ups included);
+        if it cannot be built the next one in the ranking is tried. A deck is only taken when it scores higher
+        than the account's own deck.
+        Accounts without a buildable deck keep their own deck from the file (or are left out when they have none).
+
+        Returns a new 'parsed' dict (norm_name -> (raw_name, deck_str)) or None when cancelled.
+        """
+        import json as _json
+        import xml.etree.ElementTree as _ET
+        from collections import Counter as _C
+
+        card_r = self._load_card_data_with_rarity() or {}
+        card_x = self._load_card_data() or {}          # has xml_level (needed for the SP cost lookup)
+        if not card_r or not pool_rows:
+            print("  ✗ No card data / no scored decks - not possible")
+            return None
+
+        def _xl(cid):
+            _i = card_x.get(int(cid))
+            if isinstance(_i, dict):
+                return int(_i.get('xml_level', _i.get('level', 1)) or 1)
+            _i = card_r.get(int(cid)) or {}
+            return int(_i.get('level', 1) or 1)
+
+        max_lv = {}
+        max_xml = {}
+        base_xml = {}
+        rarity_of = {}
+        for _cid, _inf in card_r.items():
+            _b = _inf.get('base_id', _cid)
+            max_lv[_b] = max(max_lv.get(_b, 1), _inf.get('level', 1))
+            _x = _xl(_cid)
+            max_xml[_b] = max(max_xml.get(_b, 1), _x)
+            if _cid == _b:
+                base_xml[_b] = _x
+                rarity_of[_b] = _inf.get('rarity', 1)
+        for _b in max_xml:
+            base_xml.setdefault(_b, 1)
+            rarity_of.setdefault(_b, 1)
+
+        def _base(cid):
+            _i = card_r.get(int(cid))
+            return _i.get('base_id', int(cid)) if _i else int(cid)
+
+        # SP cost per (rarity, xml_level) step
+        sp_costs = {}
+        _lf = os.path.join(SCRIPT_DIR, 'levels.xml')
+        if os.path.isfile(_lf):
+            try:
+                for _cl in _ET.parse(_lf).getroot().findall('card_level'):
+                    _r, _l, _s = _cl.find('rarity'), _cl.find('level'), _cl.find('sp_cost')
+                    if _r is not None and _l is not None and _s is not None:
+                        sp_costs[(int(_r.text), int(_l.text))] = int(_s.text)
+            except Exception as _e:
+                print(f"  ⚠ Could not read levels.xml ({_e}) - SP need is shown as 0")
+        else:
+            print("  ⚠ levels.xml not found - SP need is shown as 0")
+
+        def _sp_up(b, lv_from):
+            return sum(sp_costs.get((rarity_of.get(b, 1), l), 0) for l in range(lv_from, max_xml.get(b, lv_from)))
+
+        # Fusion recipes: result base id -> [(ingredient base id, number)]
+        recipes = {}
+        _ff = os.path.join(SCRIPT_DIR, 'fusion_recipes_cj2.xml')
+        if os.path.isfile(_ff):
+            try:
+                for _rc in _ET.parse(_ff).getroot().findall('fusion_recipe'):
+                    _ce = _rc.find('card_id')
+                    if _ce is None or not _ce.text:
+                        continue
+                    _ing = [(_base(r.get('card_id')), int(r.get('number') or 1))
+                            for r in _rc.findall('resource') if r.get('card_id')]
+                    if _ing:
+                        recipes[_base(_ce.text)] = _ing
+            except Exception as _e:
+                print(f"  ⚠ Could not read fusion recipes ({_e}) - fusion is not considered")
+
+        # Candidate decks (best first, duplicates removed)
+        decks = []
+        seen = set()
+        for row in sorted(pool_rows, key=lambda r: -r['score']):
+            parts = [p.strip() for p in row['deck'].split(',')]
+            ids = []
+            ok = True
+            for i, part in enumerate(parts):
+                cnt = 1
+                if ' #' in part:
+                    _np, _c = part.rsplit(' #', 1)
+                    if _c.isdigit():
+                        part, cnt = _np.strip(), int(_c)
+                cid = resolve_name(part)
+                if cid is None:
+                    ok = False
+                    break
+                ids.append((cid, cnt))
+            if not ok or len(ids) < 2:
+                continue
+            cmd_b = _base(ids[0][0])
+            dom_b = _base(ids[1][0])
+            cards = _C()
+            for cid, cnt in ids[2:]:
+                cards[_base(cid)] += cnt
+            key = (cmd_b, dom_b, tuple(sorted(cards.items())))
+            if key in seen:
+                continue
+            seen.add(key)
+            decks.append({'acc': row['acc'], 'score': row['score'], 'deck': row['deck'],
+                          'cmd': cmd_b, 'dom': dom_b, 'cards': cards,
+                          'cmd_id': ids[0][0], 'dom_id': ids[1][0], 'parts': parts})
+        score_by_acc = {r['acc'].lower(): r['score'] for r in pool_rows}
+        print(f"\n  Candidate decks: {len(decks)} (best {decks[0]['score']:.2f}, worst {decks[-1]['score']:.2f})")
+        print("  Reading inventories (login per account) ...")
+
+        bb_cost = {}      # (base id, xml level) -> buyback SP per copy (filled per account)
+
+        def _try_build(deck, lv_inv, bb_inv):
+            """Simulates the build. lv_inv / bb_inv: {base id: Counter(xml_level -> copies)} (inventory / restore tab).
+            Order per card: owned copies -> restore tab (buyback) -> fusion. Level-ups are counted with SP.
+            Returns (ok, fusions, levelup copies, SP, restored copies, missing Counter(base id -> copies))."""
+            local = {}
+            bbl = {}
+            st = {'fuse': 0, 'lvl': 0, 'sp': 0, 'rest': 0}
+
+            def _copies(b):
+                if b not in local:
+                    local[b] = _C(lv_inv.get(b, {}))
+                return local[b]
+
+            def _bbc(b):
+                if b not in bbl:
+                    bbl[b] = _C(bb_inv.get(b, {}))
+                return bbl[b]
+
+            def need(b, n, depth=0):
+                c = _copies(b)
+                left = n
+                for lv in sorted(c, reverse=True):
+                    if left <= 0:
+                        break
+                    t = min(c[lv], left)
+                    if t <= 0:
+                        continue
+                    c[lv] -= t
+                    left -= t
+                    if lv < max_xml.get(b, lv):
+                        st['lvl'] += t
+                        st['sp'] += _sp_up(b, lv) * t
+                if left > 0:
+                    r = _bbc(b)
+                    for lv in sorted(r, reverse=True):
+                        if left <= 0:
+                            break
+                        t = min(r[lv], left)
+                        if t <= 0:
+                            continue
+                        r[lv] -= t
+                        left -= t
+                        st['rest'] += t
+                        st['sp'] += bb_cost.get((b, lv), 20) * t
+                        if lv < max_xml.get(b, lv):
+                            st['lvl'] += t
+                            st['sp'] += _sp_up(b, lv) * t
+                if left <= 0:
+                    return True
+                if b in recipes and depth < 5:
+                    st['fuse'] += left
+                    st['lvl'] += left
+                    st['sp'] += _sp_up(b, base_xml.get(b, 1)) * left
+                    good = True
+                    for ing, k in recipes[b]:
+                        if not need(ing, k * left, depth + 1):
+                            good = False
+                    return good
+                return False
+
+            missing = _C()
+            for b, n in deck['cards'].items():
+                for _k in range(n):
+                    _sn = ({k: _C(v) for k, v in local.items()}, {k: _C(v) for k, v in bbl.items()}, dict(st))
+                    if not need(b, 1):
+                        local.clear(); local.update(_sn[0]); bbl.clear(); bbl.update(_sn[1]); st.update(_sn[2])
+                        missing[b] += 1
+            return (not missing), st['fuse'], st['lvl'], st['sp'], st['rest'], missing
+
+        new_parsed = {}
+        rows_out = []
+        _closest_lines = []
+        self._import_plan_info = {}   # norm name -> (old score, new score, deck from) for the summary at the end
+        for sf in settings_files:
+            nick = os.path.basename(sf).replace('settings_', '').replace('.json', '')
+            try:
+                with open(sf, 'r', encoding='utf-8') as fh:
+                    cfg = _json.load(fh)
+                if not cfg.get('play_enabled', True):
+                    continue
+            except Exception:
+                continue
+            kong = (cfg.get('kong_name') or cfg.get('request_data', {}).get('kong_name') or nick)
+            norm = ''.join(c if c.isalnum() or c in '-_' else '' for c in kong).lower()
+            own = parsed.get(norm)
+            try:
+                tmp = TyrantCommander(sf)
+                if not tmp.initialize(verbose=False):
+                    print(f"  ✗  {kong}: login failed - keeps own deck")
+                    if own:
+                        new_parsed[norm] = own
+                    continue
+                user_cards = tmp.init_data.get('user_cards', {})
+                sp_have = int((tmp.init_data.get('user_data') or {}).get('salvage', 0) or 0)
+            except Exception as _e:
+                print(f"  ✗  {kong}: {_e} - keeps own deck")
+                if own:
+                    new_parsed[norm] = own
+                continue
+            lv_inv = {}
+            for cid, info in user_cards.items():
+                try:
+                    n = int((info or {}).get('num_owned', 0))
+                    ci = card_r.get(int(cid))
+                except (TypeError, ValueError):
+                    continue
+                if n <= 0 or not ci:
+                    continue
+                b = ci.get('base_id', int(cid))
+                lv_inv.setdefault(b, _C())[_xl(cid)] += n
+            bb_inv = {}
+            bb_cost.clear()
+            for cid, info in (tmp.init_data.get('buyback_data') or {}).items():
+                try:
+                    n = int((info or {}).get('number', 0))
+                    ci = card_r.get(int(cid))
+                except (TypeError, ValueError):
+                    continue
+                if n <= 0 or not ci:
+                    continue
+                b = ci.get('base_id', int(cid))
+                _xlv = _xl(cid)
+                bb_inv.setdefault(b, _C())[_xlv] += n
+                _ra, _ti = ci.get('rarity', 3), ci.get('tier', 0)
+                bb_cost[(b, _xlv)] = BUYBACK_COSTS.get((_ra, _ti)) or BUYBACK_COSTS.get((_ra, 0), 20)
+            own_score = score_by_acc.get(own[0].lower()) if own else None
+
+            def _owned_exact(cid):
+                try:
+                    return int((user_cards.get(str(cid)) or {}).get('num_owned', 0)) >= 1
+                except (TypeError, ValueError):
+                    return False
+
+            # The account's own commander / dominion from the file (used when the source deck's are not owned
+            # at the same level - nothing is built or reset for them)
+            own_parts = [p.strip() for p in own[1].split(',')] if own else []
+            own_cmd = own_parts[0] if own_parts else None
+            own_dom = None
+            if len(own_parts) > 1:
+                try:
+                    _oid = resolve_name(own_parts[1].rsplit(' #', 1)[0].strip())
+                    if _oid is not None and get_dominion_branch(int(_oid)) is not None:
+                        own_dom = own_parts[1]
+                except Exception:
+                    own_dom = None
+
+            def _bname(b):
+                return (card_r.get(int(b)) or {}).get('name', f'ID_{b}')
+
+            def _pick():
+                """Walks the ranking (best first). A deck is taken when it can be fielded completely, or when at
+                most 10 % of its cards are missing - it is then set without the missing cards (e.g. 9 of 10;
+                score is an estimate). Returns (chosen, closest)."""
+                closest = None
+                for dk in decks:
+                    if own_score is not None and dk['score'] <= own_score:
+                        break                       # nothing better than the own deck from here on
+                    c_kept = not _owned_exact(dk['cmd_id'])
+                    d_kept = bool(dk['dom']) and not _owned_exact(dk['dom_id'])
+                    ok, nf, nl, sp, nr, miss = _try_build(dk, lv_inv, bb_inv)
+                    nmiss = sum(miss.values())
+                    if not ok:
+                        if closest is None or (nmiss, -dk['score']) < (closest[0], -closest[1]['score']):
+                            closest = (nmiss, dk, miss, False)
+                    if ok:
+                        return (dk, nf, nl, sp, nr, c_kept, d_kept, None, dk['parts']), closest
+                    if nmiss > int(sum(dk['cards'].values()) * 0.10 + 1e-9):
+                        continue
+                    # near miss: set the deck without the missing cards
+                    keep = _C(dk['cards'])
+                    keep.subtract(miss)
+                    final = {'cards': _C(+keep)}
+                    ok2, nf, nl, sp, nr, miss2 = _try_build(final, lv_inv, bb_inv)
+                    if not ok2:
+                        continue
+                    _left = _C(miss)
+                    _np = list(dk['parts'][:2])
+                    for _p in dk['parts'][2:]:
+                        _nm, _cnt = _p, 1
+                        if ' #' in _p:
+                            _a, _c = _p.rsplit(' #', 1)
+                            if _c.isdigit():
+                                _nm, _cnt = _a.strip(), int(_c)
+                        _ci = resolve_name(_nm)
+                        _bb = _base(_ci) if _ci is not None else None
+                        _cut = min(_left[_bb], _cnt) if _bb is not None else 0
+                        if _cut:
+                            _left[_bb] -= _cut
+                            _cnt -= _cut
+                        if _cnt > 0:
+                            _np.append(_nm if _cnt == 1 else f"{_nm} #{_cnt}")
+                    _tot = sum(dk['cards'].values())
+                    note = f"{sum(keep.values())}/{_tot} cards, without " + ', '.join(_bname(_b) for _b in miss.elements())
+                    return (dk, nf, nl, sp, nr, c_kept, d_kept, note, _np), closest
+                return None, closest
+
+            # first deck of the ranking that can be fielded (completely, or with <= 10 % of the cards replaced);
+            # commander / dominion not owned at the same level stay the account's own ones (score = estimate, ~)
+            chosen, closest = _pick()
+            if chosen:
+                dk, nf, nl, sp, nr, c_kept, d_kept, note, _dparts = chosen
+                _dparts = list(_dparts)
+                # commander / dominion do not decide whether a deck is taken: not owned at the source level ->
+                # the account's own ones from the file; accounts without a line keep the slot's current ones
+                # (replaced when the deck is set, see update_deck_from_import)
+                if own_cmd:
+                    if c_kept:
+                        _dparts[0] = own_cmd
+                    if d_kept:
+                        if own_dom:
+                            _dparts[1] = own_dom
+                        else:
+                            del _dparts[1]
+                _kept = '+'.join(x for x, f in (('cmd', c_kept), ('dom', d_kept)) if f)
+                new_parsed[norm] = (kong, ', '.join(_dparts))
+                rows_out.append((kong, own_score, dk['score'], dk['acc'], nf, nl, sp, sp_have, _kept, note or '', nr))
+                self._import_plan_info[norm] = (own_score, dk['score'], dk['acc'], _kept or ('fill' if note else ''))
+            else:
+                if own:
+                    new_parsed[norm] = own
+                    rows_out.append((kong, own_score, own_score, '(own deck)', 0, 0, 0, sp_have, '', '', 0))
+                    self._import_plan_info[norm] = (own_score, own_score, '(own deck)', '')
+                else:
+                    rows_out.append((kong, None, None, '(nothing buildable)', 0, 0, 0, sp_have, '', '', 0))
+                if closest:
+                    _nm_, _dk_, _ms_, _ncd_ = closest
+                    _mt = ', '.join(f"{_n}x {_bname(_b)}" for _b, _n in _ms_.items())
+                    if _ncd_:
+                        _mt = (_mt + ' + ' if _mt else '') + 'commander/dominion of that deck (not owned at that level)'
+                    _closest_lines.append(f"{kong}: deck of {_dk_['acc']} ({_dk_['score']:.1f}) - missing {_mt}"
+                                          + (f"  [{_nm_} of {sum(_dk_['cards'].values())} cards]" if _nm_ else ''))
+
+        print(f"\n  {'Account':<18}{'old':>8}{'new':>9}  {'from':<18}{'fuse':>5}{'lvl':>5}{'buy':>5}{'SP need':>9}{'SP have':>9}  {'own kept':<9}")
+        print("  " + "-" * 99)
+        for kong, o, n, src, nf, nl, sp, sph, kept, note, nr in rows_out:
+            _o = f"{o:.1f}" if o is not None else "-"
+            _n = (f"{n:.1f}" + ("~" if (kept or note) else "")) if n is not None else "-"
+            _flag = " !" if sp > sph else ""
+            print(f"  {kong:<18}{_o:>8}{_n:>9}  {src:<18}{nf:>5}{nl:>5}{nr:>5}{sp:>9}{sph:>9}  {kept:<9}{_flag}")
+        _notes = [(r[0], r[9]) for r in rows_out if r[9]]
+        if _notes:
+            print("\n  Decks set with missing cards (up to 10 % of the cards):")
+            for _k, _t in _notes:
+                print(f"   • {_k}: {_t}")
+        if _closest_lines:
+            print("\n  Closest decks for accounts without a better deck they can field:")
+            for _l in _closest_lines:
+                print(f"   • {_l}")
+        _chg = [r for r in rows_out if r[3] and not r[3].startswith('(') and r[3].lower() != r[0].lower()]
+        _olds = [r[1] for r in rows_out if r[1] is not None and r[2] is not None]
+        _news = [r[2] for r in rows_out if r[1] is not None and r[2] is not None]
+        if _olds:
+            print(f"\n  Accounts with a different deck: {len(_chg)} of {len(rows_out)}   "
+                  f"average score {sum(_olds)/len(_olds):.1f} -> {sum(_news)/len(_news):.1f}")
+        print("  fuse = fusions needed, lvl = card copies that still have to be levelled up (SP), buy = cards bought back from the Restore tab;")
+        print("  SP need = estimate for buy-back, level-ups and fusions;  ! = SP not enough")
+        print("  own kept = commander / dominion of the source deck not owned at the same level -> the account's own one stays")
+        print("  (own line of the file, or the one currently in the slot; nothing is built or reset for them);")
+        print("  ~ = score of the source deck, only an estimate (own commander/dominion kept or deck set with up to 10 % of the cards missing)")
+        ans = input_with_esc("\n  Apply this plan? (Y/N, ESC=Cancel): ")
+        if ans is None or ans.strip().upper() != 'Y':
+            return None
+        return new_parsed
 
     def set_attack_defense_all_accounts(self):
         """
@@ -23274,17 +23868,26 @@ $(document).ready(function(){
                     success = True
 
             if success:
-                print(f"✓ {quantity}x {info['name']} for {cost:,} SP bought back")
-                if 'user_data' in result and 'salvage' in result['user_data']:
-                    print(f"  Remaining SP: {int(result['user_data']['salvage']):,}")
-                else:
-                    print(f"  Remaining SP: {current_sp - cost:,} (estimated)")
-
-                # Update cached init_data so subsequent calls see current values
+                # Verify that the server really booked the purchase (the response can
+                # contain buyback_data / user_data without any change having happened).
+                _bb_before = int(info.get('number', 0))
+                _own_before = int(self.init_data.get('user_cards', {}).get(str(card_id), {}).get('num_owned', 0))
                 if 'user_data' in result:
                     self.init_data['user_data'].update(result['user_data'])
-                if 'buyback_data' in result:
-                    self.init_data['buyback_data'] = result['buyback_data']
+                self.initialize(verbose=False)
+                _sp_after = int(self.init_data.get('user_data', {}).get('salvage', 0))
+                _bb_after = int(self.init_data.get('buyback_data', {}).get(str(card_id), {}).get('number', 0))
+                _own_after = int(self.init_data.get('user_cards', {}).get(str(card_id), {}).get('num_owned', 0))
+                if _sp_after >= current_sp and _bb_after >= _bb_before and _own_after <= _own_before:
+                    print(f"✗ Buyback had no effect on the server: {info['name']} x{quantity} "
+                          f"(SP {current_sp:,} -> {_sp_after:,}, store {_bb_before} -> {_bb_after}, owned {_own_before} -> {_own_after})")
+                    try:
+                        print(f"  Raw response: {str(result)[:500]}")
+                    except Exception:
+                        pass
+                    return None
+                print(f"✓ {quantity}x {info['name']} for {cost:,} SP bought back")
+                print(f"  Remaining SP: {_sp_after:,}")
 
                 print(f"\n✓ Restore successful: {quantity}x {info['name']}")
                 return result
@@ -24148,9 +24751,11 @@ $(document).ready(function(){
 
         print("="*60)
 
-    def unlock_all_cards(self):
+    def unlock_all_cards(self, delay=0.15, stop_on_wait=False):
         """
         Unlocks all locked cards in the inventory (setCardLock locked=0).
+        delay        - pause in seconds between two cards (default 0.15 = menu 11; menu 26 uses a slower pace)
+        stop_on_wait - stop at the first "please wait" from the server instead of trying the remaining cards
         Locked status is visible in user_cards as is_locked=True.
         Buyback cards are not part of user_cards and are skipped automatically.
         """
@@ -24164,7 +24769,7 @@ $(document).ready(function(){
 
         if not locked_ids:
             print("\n✓ No locked cards found.")
-            return
+            return (0, 0, 0, False)
 
         card_data = self._load_card_data()
         total = len(locked_ids)
@@ -24175,6 +24780,7 @@ $(document).ready(function(){
         bar_width = 40
         ok = 0
         failed = []
+        waited = False
 
         def _redraw(done):
             filled = int(bar_width * done / total)
@@ -24196,11 +24802,14 @@ $(document).ready(function(){
             except PleaseWaitError as e:
                 failed.append(cname)
                 print(f"\n  ✗ {cname}: API busy – {e}")
+                if stop_on_wait:
+                    waited = True
+                    break
             except Exception as e:
                 failed.append(cname)
                 print(f"\n  ✗ {cname}: {e}")
             _redraw(idx)
-            sleep(0.15)
+            sleep(delay)
 
         print()
         print(f"{'─'*55}")
@@ -24208,6 +24817,330 @@ $(document).ready(function(){
         print(f"  {status}  {ok}/{total} cards unlocked"
               + (f"  |  {len(failed)} failed" if failed else ''))
         print(f"{'='*55}")
+        return (ok, total, len(failed), waited)
+
+    def unlock_all_cards_all_accounts(self):
+        """Runs unlock_all_cards once for every play_enabled account and prints a summary at the end."""
+        import glob as _glob, json as _json
+
+        settings_dirs  = [SCRIPT_DIR, os.path.join(SCRIPT_DIR, 'settings')]
+        settings_files = []
+        for sd in settings_dirs:
+            settings_files += _glob.glob(os.path.join(sd, 'settings_*.json'))
+        settings_files = [f for f in settings_files
+                          if not os.path.basename(f).startswith('settings_TEMPLATE')]
+        settings_files = sorted({os.path.normpath(f): f for f in settings_files}.values())
+
+        print(f"\n{'='*65}")
+        print(f"  UNLOCK ALL CARDS - ALL ACCOUNTS")
+        print(f"{'='*65}")
+
+        # Slow pace on purpose (many requests in a row can trigger the server throttle / a soft ban)
+        UNLOCK_DELAY_CARD    = 1.0    # seconds between two cards
+        UNLOCK_DELAY_ACCOUNT = 3.0    # seconds between two accounts
+        print(f"  Pace: {UNLOCK_DELAY_CARD:g} s per card, {UNLOCK_DELAY_ACCOUNT:g} s between accounts; "
+              f"stops at the first 'please wait' from the server")
+
+        ok = 0; skipped = 0; failed = 0
+        stopped = False
+        _first = True
+        rows = []   # (account, status, unlocked, locked total, failed cards / note)
+        for sf in settings_files:
+            nick = os.path.basename(sf).replace('settings_', '').replace('.json', '')
+            try:
+                with open(sf, 'r', encoding='utf-8') as fh:
+                    cfg = _json.load(fh)
+                if not cfg.get('play_enabled', True):
+                    skipped += 1
+                    continue
+            except Exception:
+                skipped += 1
+                continue
+
+            if stopped:
+                rows.append((nick, 'NOT RUN', 0, 0, "stopped: server asked to wait"))
+                continue
+            if not _first:
+                sleep(UNLOCK_DELAY_ACCOUNT)
+            _first = False
+
+            print(f"\n{'─'*65}")
+            print(f"  [{nick}]")
+            try:
+                tmp = TyrantCommander(sf)
+                if not tmp.initialize(verbose=False):
+                    print(f"  ✗ Login failed")
+                    failed += 1
+                    rows.append((nick, 'FAILED', 0, 0, 'login failed'))
+                    continue
+                res = tmp.unlock_all_cards(delay=UNLOCK_DELAY_CARD, stop_on_wait=True)
+                _u, _t, _f, _w = res if res else (0, 0, 0, False)
+                if _w:
+                    stopped = True
+                    failed += 1
+                    rows.append((nick, 'INCOMPLETE', _u, _t, "server asked to wait - run stopped"))
+                    print(f"\n  ⚠ Server asked to wait - stopping; remaining accounts are not processed.")
+                    continue
+                if _f:
+                    failed += 1
+                    rows.append((nick, 'INCOMPLETE', _u, _t, f"{_f} card(s) could not be unlocked"))
+                else:
+                    ok += 1
+                    rows.append((nick, 'OK', _u, _t, '' if _t else 'nothing locked'))
+            except Exception as e:
+                print(f"  ✗ {e}")
+                failed += 1
+                rows.append((nick, 'FAILED', 0, 0, str(e)[:60]))
+
+        print(f"\n{'='*65}")
+        print(f"  SUMMARY - UNLOCK ALL CARDS")
+        print(f"{'='*65}")
+        print(f"  {'Account':<20}{'Result':<12}{'Unlocked':>9}{'Locked':>8}  Note")
+        print("  " + "-" * 61)
+        for nick, st, u, t, note in sorted(rows, key=lambda r: (r[1] == 'OK', r[0].lower())):
+            print(f"  {nick:<20}{st:<12}{u:>9}{t:>8}  {note}")
+        print(f"\n  Done — {ok} ✓  {failed} ✗  {skipped} skipped (disabled)   "
+              f"{sum(r[2] for r in rows)} cards unlocked in total")
+        print(f"{'='*65}")
+
+    # ── Event Box (buyStorePromoTokens) ───────────────────────────────────────
+    BOX_BONUS_CARD_ID = 43452        # extra reward that comes with every purchase (not a box card)
+    BOX_REPEAT_DISCOUNT_ID = 6       # "Buy x10" (is_repeatable); deals 1-5 are one-time per box
+
+    @staticmethod
+    def _find_box_promo(promos):
+        """Returns the active event-box entry (item_type 8) from a store_promos list, or None."""
+        if isinstance(promos, dict):
+            promos = list(promos.values())
+        for p in promos or []:
+            if isinstance(p, dict) and str(p.get('item_type')) == '8':
+                return p
+        return None
+
+    @staticmethod
+    def _box_progress(promo):
+        """(cards drawn in the current box cycle, cards in a box) from a store_promo entry."""
+        try:
+            total = sum(int(c.get('count', 1)) for c in promo.get('card', []))
+            drawn = sum(int(v) for v in (promo.get('cards_received') or {}).values())
+        except Exception:
+            return 0, 0
+        return drawn, total
+
+    def buy_event_box(self, boxes=1, reserve=0, delay=1.5, stop_on_wait=True, dry_run=False):
+        """
+        Buys the active event box for this account until `boxes` complete boxes have been drawn.
+          Goal = cards per box * boxes - cards already drawn in the current cycle (store_promos.cards_received);
+          the still-offered one-time deals (1-5) come first, then "Buy x10" until the goal is reached
+          (e.g. fresh box of 28: deals = 19 cards + 1x Buy x10 = 29; the surplus card counts towards the next box).
+        Returns dict(status, deals, x10, spent, wb_left, note, waited)
+        status: OK / INCOMPLETE / FAILED / NO BOX
+        """
+        out = {'status': 'OK', 'deals': 0, 'x10': 0, 'spent': 0, 'wb_left': 0, 'note': '', 'waited': False}
+        self.initialize(verbose=False)
+        ud = self.init_data.get('user_data', {})
+        wb = int(ud.get('tokens', 0))
+        out['wb_left'] = wb
+        promo = self._find_box_promo(self.init_data.get('store_promos'))
+        if not promo:
+            out.update(status='NO BOX', note='no active event box')
+            print("  ✗ No active event box in the store")
+            return out
+
+        box_id   = int(promo.get('item_id', promo.get('id', 0)))
+        box_name = promo.get('name', f'Box {box_id}')
+        box_cost = promo.get('wb_cost', '60')
+        card_data = self._load_card_data()
+
+        def _cname(cid):
+            i = card_data.get(int(cid), {})
+            return i.get('name', f'ID_{cid}') if isinstance(i, dict) else f'ID_{cid}'
+
+        cur = (promo.get('box_discount') or {})
+        deals_pending = bool(cur) and int(cur.get('box_discount_id', 0) or 0) != self.BOX_REPEAT_DISCOUNT_ID
+        drawn, total = self._box_progress(promo)
+        goal = max(1, boxes) * total - drawn          # cards still to draw
+        drawn_now = 0
+        print(f"  {box_name}  |  WB: {wb:,}  |  box progress {drawn}/{total}  |  "
+              f"goal: {goal} more cards ({boxes} box{'es' if boxes != 1 else ''})"
+              f"{'  |  deals still available' if deals_pending else ''}")
+
+        _xml_disc = {}
+        if dry_run:   # prices of the following deals (no server state in a dry run) from event_box.xml
+            try:
+                import xml.etree.ElementTree as _ET
+                _dd = os.path.join(SCRIPT_DIR, 'data') if os.path.isdir(os.path.join(SCRIPT_DIR, 'data')) else SCRIPT_DIR
+                for _b in _ET.parse(os.path.join(_dd, 'event_box.xml')).getroot().iter('event_box'):
+                    if (_b.findtext('id') or '').strip() == str(box_id):
+                        for _d in _b.findall('box_discount'):
+                            _xml_disc[int(_d.findtext('box_discount_id'))] = (_d.findtext('name'), int(_d.findtext('wb_cost')),
+                                                                          len(_d.findall('cards/card')))
+            except Exception:
+                pass
+        deals_done = x10_done = 0
+        spent = 0
+        while True:
+            cur = (promo.get('box_discount') or {})
+            did = int(cur.get('box_discount_id', 0) or 0)
+            if not did:
+                out['note'] = 'server offers no further deal'
+                break
+            is_x10 = (did == self.BOX_REPEAT_DISCOUNT_ID)
+            if drawn_now >= goal:
+                break
+            cost = int(cur.get('wb_cost', 0) or 0)
+            if wb - cost < reserve:
+                out.update(status='INCOMPLETE', note=f"not enough WB for '{cur.get('name')}' ({cost:,} needed, {wb:,} have, reserve {reserve:,})")
+                print(f"  ⚠ {out['note']}")
+                break
+            if dry_run:
+                print(f"  [dry run] would buy: {cur.get('name')} ({cost:,} WB)")
+                wb -= cost; spent += cost
+                if is_x10: x10_done += 1
+                else: deals_done += 1
+                drawn_now += _xml_disc.get(did, ('', 0, 10 if is_x10 else {1: 1, 2: 2, 3: 1, 4: 5, 5: 10}.get(did, 1)))[2]
+                # no server state in dry run: deals are assumed to run 1..5 then x10
+                nxt = did + 1 if not is_x10 and did < 5 else self.BOX_REPEAT_DISCOUNT_ID
+                _nm, _co = _xml_disc.get(nxt, (f'#{nxt}', cost, 0))[:2]
+                promo = dict(promo, box_discount={'box_discount_id': nxt, 'name': _nm, 'wb_cost': _co})
+                continue
+            try:
+                res = self.api.call('buyStorePromoTokens', item_id=box_id, item_type=8,
+                                    box_discount_id=did, expected_cost=box_cost)
+            except PleaseWaitError as e:
+                print(f"  ✗ API busy – {e}")
+                out.update(status='INCOMPLETE', waited=True, note='server asked to wait')
+                break
+            except Exception as e:
+                out.update(status='FAILED', note=str(e)[:60])
+                print(f"  ✗ {e}")
+                break
+            if not (res and res.get('result') in (True, 1, '1', 'true')):
+                self._print_api_error(res, "Buy box")
+                out.update(status='FAILED', note=f"'{cur.get('name')}' rejected by server")
+                break
+
+            if 'user_data' in res:
+                self.init_data['user_data'].update(res['user_data'])
+                wb = int(res['user_data'].get('tokens', wb - cost))
+            else:
+                wb -= cost
+            spent += cost
+            if is_x10: x10_done += 1
+            else: deals_done += 1
+
+            newp = self._find_box_promo(res.get('store_promos'))
+            if newp:
+                promo = newp
+            else:
+                promo = dict(promo, box_discount={})
+            cards = []; bonus = 0
+            for c in res.get('new_cards_data', []):
+                if int(c.get('id', 0)) == self.BOX_BONUS_CARD_ID:
+                    bonus += int(c.get('number', 1))
+                else:
+                    drawn_now += int(c.get('number', 1))
+                    cards.append(_cname(c['id']) + (f" x{c['number']}" if int(c.get('number', 1)) > 1 else ''))
+            d2, t2 = self._box_progress(promo)
+            print(f"  ✓ {cur.get('name')} (-{cost:,} WB)  WB left {wb:,}  box {d2}/{t2}"
+                  + (f"  +{bonus} x{self.BOX_BONUS_CARD_ID}" if bonus else ''))
+            if cards:
+                print(f"      {', '.join(cards)}")
+            sleep(delay)
+
+        out.update(deals=deals_done, x10=x10_done, spent=spent, wb_left=wb)
+        if out['status'] == 'OK' and not out['note'] and drawn_now < goal:
+            out.update(status='INCOMPLETE', note=f'only {drawn_now}/{goal} cards drawn')
+        print(f"  → deals {deals_done}, Buy x10 {x10_done}, cards {drawn_now}/{goal}, spent {spent:,} WB, WB left {wb:,}")
+        return out
+
+    def buy_event_box_menu(self):
+        """Menu 27: Buy the active event box for this account or all play_enabled accounts."""
+        import glob as _glob, json as _json
+        self.initialize(verbose=False)
+        promo = self._find_box_promo(self.init_data.get('store_promos'))
+        print(f"\n{'='*65}")
+        print(f"  BUY EVENT BOX")
+        print(f"{'='*65}")
+        if not promo:
+            print("  ✗ No active event box in the store")
+            return
+        drawn, total = self._box_progress(promo)
+        print(f"  Box: {promo.get('name')}  (ID {promo.get('item_id')})   {total} cards per box")
+        print(f"  Deals 1-5: one time per box; then 'Buy x10' for 600 WB (as often as you like)")
+        print(f"  Plan per account: remaining deals first, then Buy x10 until the box(es) are drawn "
+              f"(fresh box: deals + 1x Buy x10; afterwards usually 3x Buy x10 per box)")
+        try:
+            scope = input("\n  [1] this account  [2] all enabled accounts  [0] cancel (default 1): ").strip() or '1'
+            if scope == '0':
+                return
+            boxes = int(input("  Number of boxes (default 1): ").strip() or '1')
+            reserve = int(input("  WB reserve to keep per account (default 3000): ").strip() or '3000')
+        except (ValueError, KeyboardInterrupt):
+            print("  ✗ Canceled")
+            return
+        boxes = max(1, boxes); reserve = max(0, reserve)
+        dry = False
+        _need = boxes * total - drawn
+        _x10 = max(0, -(-(_need - 19) // 10))        # deals give 19 cards (if still available)
+        print(f"\n  Estimate per account: {_need} cards -> deals 750 WB + {_x10}x Buy x10 = ~{750 + _x10 * 600:,} WB "
+              f"(without deals: {-(-_need // 10)}x Buy x10 = {-(-_need // 10) * 600:,} WB)")
+        if not confirm_action("Start buying?"):
+            print("  Canceled")
+            return
+
+        DELAY_BUY, DELAY_ACCOUNT = 1.5, 3.0
+        if scope != '2':
+            self.buy_event_box(boxes=boxes, reserve=reserve, delay=DELAY_BUY, dry_run=dry)
+            return
+
+        settings_files = []
+        for sd in (SCRIPT_DIR, os.path.join(SCRIPT_DIR, 'settings')):
+            settings_files += _glob.glob(os.path.join(sd, 'settings_*.json'))
+        settings_files = [f for f in settings_files if not os.path.basename(f).startswith('settings_TEMPLATE')]
+        settings_files = sorted({os.path.normpath(f): f for f in settings_files}.values())
+        rows = []; stopped = False; first = True; skipped = 0
+        for sf in settings_files:
+            nick = os.path.basename(sf).replace('settings_', '').replace('.json', '')
+            try:
+                with open(sf, 'r', encoding='utf-8') as fh:
+                    if not _json.load(fh).get('play_enabled', True):
+                        skipped += 1
+                        continue
+            except Exception:
+                skipped += 1
+                continue
+            if stopped:
+                rows.append((nick, 'NOT RUN', 0, 0, 0, 0, 'stopped: server asked to wait'))
+                continue
+            if not first:
+                sleep(DELAY_ACCOUNT)
+            first = False
+            print(f"\n{'─'*65}\n  [{nick}]")
+            try:
+                tmp = TyrantCommander(sf)
+                if not tmp.initialize(verbose=False):
+                    rows.append((nick, 'FAILED', 0, 0, 0, 0, 'login failed'))
+                    print("  ✗ Login failed")
+                    continue
+                r = tmp.buy_event_box(boxes=boxes, reserve=reserve, delay=DELAY_BUY, dry_run=dry)
+                rows.append((nick, r['status'], r['deals'], r['x10'], r['spent'], r['wb_left'], r['note']))
+                if r['waited']:
+                    stopped = True
+                    print("\n  ⚠ Server asked to wait - stopping; remaining accounts are not processed.")
+            except Exception as e:
+                rows.append((nick, 'FAILED', 0, 0, 0, 0, str(e)[:60]))
+                print(f"  ✗ {e}")
+
+        print(f"\n{'='*65}\n  SUMMARY - BUY EVENT BOX{' (dry run)' if dry else ''}\n{'='*65}")
+        print(f"  {'Account':<20}{'Result':<12}{'Deals':>6}{'x10':>5}{'WB spent':>10}{'WB left':>9}  Note")
+        print("  " + "-" * 70)
+        for nick, st, d, x, sp, left, note in sorted(rows, key=lambda r: (r[1] == 'OK', r[0].lower())):
+            print(f"  {nick:<20}{st:<12}{d:>6}{x:>5}{sp:>10,}{left:>9,}  {note}")
+        print(f"\n  Done — {sum(1 for r in rows if r[1]=='OK')} ✓  "
+              f"{sum(1 for r in rows if r[1] not in ('OK','NOT RUN'))} ✗  {skipped} skipped (disabled)   "
+              f"{sum(r[4] for r in rows):,} WB spent in total")
+        print(f"{'='*65}")
 
     @staticmethod
     def _log_outdated_ids_change(action: str, ids, detail: str = '') -> None:
@@ -26323,7 +27256,12 @@ $(document).ready(function(){
 
                 # ── Restore loop: keep restoring until nothing missing ──
                 _restore_rounds = 0
+                _prev_restore_plan = None
                 while restore_plan and _restore_rounds < 10:
+                    if _prev_restore_plan == restore_plan:
+                        print(f"  ✗ Same restore plan as previous round - restored cards are not counted as available. Aborting build.")
+                        return True
+                    _prev_restore_plan = dict(restore_plan)
                     _restore_rounds += 1
                     print(f"  -> Restoring {len(restore_plan)} card type(s) from buyback (round {_restore_rounds})...")
                     _buyback_info_cache = self.get_buyback_info()
@@ -29386,6 +30324,10 @@ def interactive_menu():
             commander.salvage_outdated_menu(); input("\n[ENTER] to continue...")
         elif choice == "28":
             commander.unlock_all_cards(); input("\n[ENTER] to continue...")
+        elif choice == "buy_box":
+            commander.buy_event_box_menu(); input("\n[ENTER] to continue...")
+        elif choice == "unlock_all_all":
+            commander.unlock_all_cards_all_accounts(); input("\n[ENTER] to continue...")
         elif choice == "uc":
             commander.unlock_commander(); input("\n[ENTER] to continue...")
         elif choice == "29":
@@ -29430,6 +30372,8 @@ def interactive_menu():
             commander.optimize_mission_deck_all_accounts(); input("\n[ENTER] to continue...")
         elif choice == "deck_import":
             commander.update_deck_from_import(); input("\n[ENTER] to continue...")
+        elif choice == "deck_import_best":
+            commander.update_best_deck_from_import(); input("\n[ENTER] to continue...")
         elif choice == "salvage_outdated_all":
             commander.salvage_outdated_all_accounts(); input("\n[ENTER] to continue...")
         elif choice == "shards_all":
@@ -29671,8 +30615,11 @@ def interactive_menu():
             '22': 'fuse_maxed_all',
             '23': 'fill_sp',
             '24': 'fill_sp_all',
+            '25': 'deck_import_best',
+            '26': 'unlock_all_all',
+            '27': 'buy_box',
         }
-        _multi_opts = {'95', 'set_ad_all', 'opt_mission_all', 'salvage_outdated_all', 'shards_all', 'fuse_maxed_all', 'fill_sp_all'}
+        _multi_opts = {'95', 'set_ad_all', 'opt_mission_all', 'salvage_outdated_all', 'shards_all', 'fuse_maxed_all', 'fill_sp_all', 'deck_import_best', 'unlock_all_all'}
         while True:
             print("\n" + "="*52)
             print("  INVENTORY & CARD MANAGEMENT")
@@ -29702,6 +30649,9 @@ def interactive_menu():
                 print("  22.   Fuse All Maxed Cards – All Accounts")
                 print("  23.   Fill SP to Cap (Buy + Salvage loop)")
                 print("  24.   Fill SP to Cap – All Accounts")
+                print("  25.   Best Deck from Import File (best buildable deck per account)")
+                print("  26.   Unlock All Cards – All Accounts")
+            print("  27.   Buy Event Box (deals + Buy x10)")
             print("─"*52)
             print("  0.   ← Back to Main Menu")
             print("="*52)
